@@ -23,7 +23,9 @@ var newSymbols = []string{"NS_DESC_", "CM_", "BA_DEF_", "BA_", "VAL_", "CAT_DEF_
 // nodes, value tables, messages, signals, senders, receivers, multiplexer
 // switches and signal groups as bare identifiers, so they must be DBC
 // identifiers (a letter, '_' or a byte from 0x80 up, then those or
-// digits); node and receiver names must not be DBC keywords either.
+// digits, or digits glued to such a name, as "1abc", which [Parse] also
+// reads as one name); node and receiver names must not be DBC keywords
+// either.
 // Names from KCD or ARXML may be any text.
 var ErrName = errors.New("dbc: name is not a DBC identifier")
 
@@ -62,17 +64,13 @@ func (w *writer) p(format string, args ...any) {
 	}
 }
 
-// identifier reports whether s reads back as one identifier token.
+// identifier reports whether s reads back as one identifier token. It asks
+// the lexer, so it accepts exactly what [Parse] reads as a name, including
+// the digit-led names ("1abc") the lexer keeps whole, and rejects digit-led
+// text that lexes as a number ("123", "1e5", "0x1A").
 func identifier(s string) bool {
-	if s == "" || !isIdentStart(s[0]) {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		if !isIdentPart(s[i]) {
-			return false
-		}
-	}
-	return true
+	t, err := newLexer(s).next(true)
+	return err == nil && t.kind == tIdent && t.text == s
 }
 
 // checkNames reports the first name of db that is not a DBC identifier.

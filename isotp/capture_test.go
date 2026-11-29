@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -539,15 +540,21 @@ func ecuSide(t *testing.T, rec recorded, x diagExchange) {
 	t.Logf("%d consecutive frames", cfs)
 }
 
-// blockingLog blocks the connection's goroutine in its next log call
-// until released.
+// blockingLog blocks the connection's goroutine in its first log call
+// until released; later calls return at once. (Close can make the
+// goroutine log again, "receive failed" with ErrClosed when it sees the
+// subscription end before done: a second blocking call would hang Close.)
 type blockingLog struct {
+	held    atomic.Bool
 	entered chan struct{}
 	release chan struct{}
 }
 
 func (h *blockingLog) Enabled(context.Context, slog.Level) bool { return true }
 func (h *blockingLog) Handle(context.Context, slog.Record) error {
+	if h.held.Swap(true) {
+		return nil
+	}
 	h.entered <- struct{}{}
 	<-h.release
 	return nil

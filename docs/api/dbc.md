@@ -20,7 +20,7 @@ Bounds on untrusted input: source of more than 64 MiB is not parsed and a databa
 var ErrName = errors.New("dbc: name is not a DBC identifier")
 ```
 
-ErrName reports a name [Write](#func-write) cannot write: DBC writes the names of nodes, value tables, messages, signals, senders, receivers, multiplexer switches and signal groups as bare identifiers, so they must be DBC identifiers (a letter, '\_' or a byte from 0x80 up, then those or digits); node and receiver names must not be DBC keywords either. Names from KCD or ARXML may be any text.
+ErrName reports a name [Write](#func-write) cannot write: DBC writes the names of nodes, value tables, messages, signals, senders, receivers, multiplexer switches and signal groups as bare identifiers, so they must be DBC identifiers (a letter, '\_' or a byte from 0x80 up, then those or digits, or digits glued to such a name, as "1abc", which [Parse](#func-parse) also reads as one name); node and receiver names must not be DBC keywords either. Names from KCD or ARXML may be any text.
 
 ## Functions
 

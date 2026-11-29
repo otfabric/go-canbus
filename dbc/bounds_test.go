@@ -110,7 +110,7 @@ func TestWriteRejectsNonIdentifiers(t *testing.T) {
 		"group":        func(db *candb.Database, v string) { db.Messages[0].SignalGroups[0].Name = v },
 		"group signal": func(db *candb.Database, v string) { db.Messages[0].SignalGroups[0].Signals[0] = v },
 	} {
-		for _, v := range []string{bad, "", "1st", "0x10", "a b", "a\"b", "a;b", "a-b"} {
+		for _, v := range []string{bad, "", "123", "1e5", "0x10", "0x", "a b", "a\"b", "a;b", "a-b"} {
 			if v == "" && name == "multiplexer" {
 				continue // no multiplexer: nothing to write
 			}
@@ -146,6 +146,36 @@ func TestWriteRejectsNonIdentifiers(t *testing.T) {
 	again, _, err := ParseBytes(buf.Bytes())
 	if err != nil || again.Messages[0].Name != "CM_" || again.Messages[0].Signals[1].Name != "Grüße" {
 		t.Fatal(err, buf.String())
+	}
+}
+
+// TestWriteDigitLedNames: the lexer reads digits glued to letters ("0A",
+// "1st") as one name, so Parse accepts them in every name position and
+// Write must write them back. Before, Write rejected them with ErrName
+// (the Nightly FuzzParse failures from 2026-11-16).
+func TestWriteDigitLedNames(t *testing.T) {
+	src := "BU_: 00A0 1st\n" +
+		"BO_ 1 000A: 2 00A0\n" +
+		" SG_ 0A : 0|1@1+ (1,0) [0|0] \"\" 1st\n" +
+		" SG_ 1e5x : 8|8@1+ (1,0) [0|0] \"\" 00A0\n" +
+		"BO_TX_BU_ 1 : 00A0,1st;\n"
+	db, _, err := ParseBytes([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := Write(&buf, db); err != nil {
+		t.Fatal(err)
+	}
+	again, _, err := ParseBytes(buf.Bytes())
+	if err != nil {
+		t.Fatal(err, buf.String())
+	}
+	m := again.MessageByName("000A")
+	if len(again.Nodes) != 2 || again.Nodes[1].Name != "1st" || m == nil ||
+		m.Signal("0A") == nil || m.Signal("1e5x") == nil ||
+		len(m.Senders) != 2 || m.Senders[1] != "1st" || m.Signal("0A").Receivers[0] != "1st" {
+		t.Fatalf("names lost in\n%s", buf.String())
 	}
 }
 
