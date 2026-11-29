@@ -14,6 +14,10 @@ that version as the release notes. Add the section, headed exactly
 
 - `dbc`: `Write` accepts the digit-led names `Parse` reads (digits glued to letters, as `0A` or `1st`, which some tools write for node names) in every name position, so a database parsed without errors writes and reads back. Before, `Write` refused them with `ErrName`. Text that reads as a number (`123`, `1e5`, `0x10`) is still refused. Found by the Nightly `FuzzParse`; the inputs are in `dbc/testdata/fuzz/FuzzParse`.
 
+### Tests
+
+- `isotp`: `TestQueuedConsecutiveFrameBeatsNCr` could hang in `Close` (the race job timed out once): its logger held every log call, also the `receive failed` record of `ErrClosed` the connection writes when it sees its subscription end before `Close`'s done. It now holds only the first call.
+
 ---
 
 ## v0.11.1
