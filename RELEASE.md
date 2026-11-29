@@ -7,7 +7,7 @@ that version as the release notes. Add the section, headed exactly
 
 ## v0.11.2
 
-**Date:** unreleased
+**Date:** 2026-11-29
 **Previous release:** v0.11.1
 
 ### Fixed
