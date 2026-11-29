@@ -5,6 +5,17 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.11.2
+
+**Date:** unreleased
+**Previous release:** v0.11.1
+
+### Fixed
+
+- `dbc`: `Write` accepts the digit-led names `Parse` reads (digits glued to letters, as `0A` or `1st`, which some tools write for node names) in every name position, so a database parsed without errors writes and reads back. Before, `Write` refused them with `ErrName`. Text that reads as a number (`123`, `1e5`, `0x10`) is still refused. Found by the Nightly `FuzzParse`; the inputs are in `dbc/testdata/fuzz/FuzzParse`.
+
+---
+
 ## v0.11.1
 
 **Date:** 2026-11-16
