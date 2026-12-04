@@ -61,13 +61,56 @@ type Conn struct {
 	wg   sync.WaitGroup
 	once sync.Once
 
-	// Reception state, owned by the reader goroutine.
+	// Reception state, owned by the receiving goroutine and kept across
+	// the goroutines that run it (see run).
 	rxBuf   []byte
 	rxLen   int
 	rxSN    byte
 	rxBlock int
 	rxStart time.Time
 	rxOn    bool
+	timer   *time.Timer      // N_Cr
+	crC     <-chan time.Time // timer.C while N_Cr runs
+	pend    pending          // the steps of the current frame still to take
+	reports []report         // the calls into Metrics and the logger still to make
+	next    int              // the next report to make
+	ended   bool             // the subscription ended and that was reported
+	observe bool             // Metrics are not NopMetrics
+	logs    bool             // a Logger is configured
+}
+
+// pending are the steps a frame's handling still has to take after a
+// flow control is sent: a flow control is sent through the bus, whose
+// Metrics may end the goroutine, so each step is marked taken before it.
+type pending struct {
+	waits    int   // WAIT flow controls to send
+	overflow bool  // an OVERFLOW flow control to send
+	cts      bool  // a CTS flow control to send
+	startCr  bool  // start N_Cr
+	failure  error // a reception error to report
+}
+
+// reportKind is the call a report makes.
+type reportKind uint8
+
+const (
+	reportReceived  reportKind = iota + 1 // Metrics.OnMessageReceived
+	reportFailed                          // Metrics.OnError for "receive"
+	reportFailedLog                       // the log entry of a reception error
+	reportQueueFull                       // the log entry of a message lost to a full queue
+	reportFCNotSent                       // the log entry of a flow control that was not sent
+	reportFCStray                         // the log entry of an unexpected flow control
+	reportFCDropped                       // the log entry of flow controls lost to a full buffer
+)
+
+// report is one call of the receiving goroutine into Metrics or the
+// logger.
+type report struct {
+	kind   reportKind
+	size   int
+	d      time.Duration
+	err    error
+	status byte
 }
 
 // Dial starts an ISO-TP connection on bus: it subscribes to RxID and
@@ -89,7 +132,13 @@ func Dial(bus *canbus.Bus, cfg Config) (*Conn, error) {
 		return nil, err
 	}
 	c := &Conn{cfg: cfg, bus: bus, sub: sub, rx: make(chan result, cfg.QueueSize),
-		fc: make(chan flowControl, 64), sem: make(chan struct{}, 1), done: make(chan struct{})}
+		fc: make(chan flowControl, 64), sem: make(chan struct{}, 1), done: make(chan struct{}),
+		timer: time.NewTimer(time.Hour)}
+	c.timer.Stop()
+	_, nop := cfg.Metrics.(NopMetrics)
+	c.observe = !nop
+	_, quiet := cfg.Logger.Handler().(discard)
+	c.logs = !quiet
 	if cfg.Addressing != Normal {
 		c.off = 1
 	}
@@ -341,12 +390,39 @@ func (c *Conn) waitFC(ctx context.Context) (flowControl, error) {
 	}
 }
 
+// run is the receiving goroutine. Code it calls may end it with
+// runtime.Goexit: a [Metrics] callback, the logger's handler, the bus's
+// Metrics while a flow control is sent. The connection then goes on on a
+// new goroutine, after that call: the reception state is in c, and every
+// call into such code is the last step marked before it is made. A panic
+// is not recovered here: Metrics and the logger are guarded where they
+// are called.
 func (c *Conn) run() {
-	defer c.wg.Done()
-	timer := time.NewTimer(time.Hour)
-	timer.Stop()
-	defer timer.Stop()
-	var crC <-chan time.Time
+	returned := false
+	defer func() {
+		if !returned {
+			go c.run()
+			return
+		}
+		c.timer.Stop()
+		c.wg.Done()
+	}()
+	c.receive()
+	returned = true
+}
+
+// receive receives until Close or the end of the bus, starting where a
+// previous goroutine left the connection.
+func (c *Conn) receive() {
+	c.proceed()
+	if c.ended {
+		return
+	}
+	if c.rxOn && c.crC == nil {
+		// The previous goroutine ended while N_Cr expired (rxOn holds
+		// only while N_Cr runs, outside expire).
+		c.expire()
+	}
 	for {
 		select {
 		case <-c.done:
@@ -356,46 +432,133 @@ func (c *Conn) run() {
 			for {
 				select {
 				case f := <-c.sub.Frames():
-					c.handle(&f, timer, &crC)
+					c.handleFrame(&f)
 				default:
-					c.deliver(nil, canbus.ErrClosed)
+					c.ended = true
+					c.result(nil, canbus.ErrClosed)
+					c.emit()
 					return
 				}
 			}
-		case <-crC:
-			// N_Cr ends at the reception of the next consecutive frame:
-			// one already queued arrived in time, though this goroutine
-			// sees it only now (select picks either ready case).
-			crC = nil
-			for drained := false; !drained; {
-				select {
-				case f := <-c.sub.Frames():
-					c.handle(&f, timer, &crC)
-				default:
-					drained = true
-				}
-			}
-			if c.rxOn && crC == nil {
-				c.rxOn = false
-				c.deliver(nil, fmt.Errorf("%w: no consecutive frame within N_Cr (%v)", ErrTimeout, c.cfg.TimeoutCr))
-			}
+		case <-c.crC:
+			c.crC = nil
+			c.expire()
 		case f := <-c.sub.Frames():
-			c.handle(&f, timer, &crC)
+			c.handleFrame(&f)
 		}
 	}
 }
 
-func (c *Conn) deliver(data []byte, err error) {
+// expire ends a reception whose N_Cr expired. N_Cr ends at the reception
+// of the next consecutive frame: one already queued arrived in time,
+// though this goroutine sees it only now (select picks either ready case).
+func (c *Conn) expire() {
+	for drained := false; !drained; {
+		select {
+		case f := <-c.sub.Frames():
+			c.handleFrame(&f)
+		default:
+			drained = true
+		}
+	}
+	if c.rxOn && c.crC == nil {
+		c.rxOn = false
+		c.result(nil, fmt.Errorf("%w: no consecutive frame within N_Cr (%v)", ErrTimeout, c.cfg.TimeoutCr))
+		c.emit()
+	}
+}
+
+// handleFrame handles f and then takes the steps and makes the reports it
+// left.
+func (c *Conn) handleFrame(f *canbus.Frame) {
+	c.handle(f)
+	c.proceed()
+}
+
+// proceed takes the pending steps and makes the reports.
+func (c *Conn) proceed() {
+	p := &c.pend
+	for p.waits > 0 {
+		p.waits--
+		c.sendFC(fcWait)
+	}
+	if p.overflow {
+		p.overflow = false
+		c.sendFC(fcOverflow)
+	}
+	if p.cts {
+		p.cts = false
+		c.sendFC(fcCTS)
+	}
+	if p.startCr {
+		p.startCr = false
+		c.startCr()
+	}
+	if err := p.failure; err != nil {
+		p.failure = nil
+		c.result(nil, err)
+	}
+	c.emit()
+}
+
+// emit makes the reports still to make, each marked made before its call.
+func (c *Conn) emit() {
+	if len(c.reports) == 0 {
+		return
+	}
+	for c.next < len(c.reports) {
+		r := c.reports[c.next]
+		c.next++
+		c.report(r)
+	}
+	clear(c.reports)
+	c.reports, c.next = c.reports[:0], 0
+}
+
+func (c *Conn) report(r report) {
+	switch r.kind {
+	case reportReceived:
+		c.cfg.Metrics.OnMessageReceived(r.size, r.d)
+	case reportFailed:
+		c.cfg.Metrics.OnError("receive", r.err)
+	case reportFailedLog:
+		c.cfg.Logger.Debug("isotp: receive failed", "rx", uint32(c.cfg.RxID), "error", r.err)
+	case reportQueueFull:
+		c.cfg.Logger.Warn("isotp: receive queue full, message dropped", "rx", uint32(c.cfg.RxID))
+	case reportFCNotSent:
+		c.cfg.Logger.Warn("isotp: flow control not sent", "error", r.err)
+	case reportFCStray:
+		c.cfg.Logger.Debug("isotp: unexpected flow control dropped", "rx", uint32(c.cfg.RxID), "status", r.status)
+	case reportFCDropped:
+		c.cfg.Logger.Warn("isotp: flow control frames dropped", "rx", uint32(c.cfg.RxID))
+	}
+}
+
+func (c *Conn) metric(r report) {
+	if c.observe {
+		c.reports = append(c.reports, r)
+	}
+}
+
+func (c *Conn) logEntry(r report) {
+	if c.logs {
+		c.reports = append(c.reports, r)
+	}
+}
+
+// result queues a received message or a reception error for Receive; its
+// reports are made by emit.
+func (c *Conn) result(data []byte, err error) {
 	if err != nil {
-		c.cfg.Metrics.OnError("receive", err)
-		c.cfg.Logger.Debug("isotp: receive failed", "rx", uint32(c.cfg.RxID), "error", err)
+		c.metric(report{kind: reportFailed, err: err})
+		c.logEntry(report{kind: reportFailedLog, err: err})
 	} else {
-		c.cfg.Metrics.OnMessageReceived(len(data), time.Since(c.rxStart))
+		c.metric(report{kind: reportReceived, size: len(data), d: time.Since(c.rxStart)})
 	}
 	select {
 	case c.rx <- result{data, err}:
 	default:
-		c.cfg.Logger.Warn("isotp: receive queue full, message dropped", "rx", uint32(c.cfg.RxID))
+		c.logEntry(report{kind: reportQueueFull})
 	}
 }
 
@@ -410,11 +573,29 @@ func (c *Conn) sendFC(status byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.TimeoutBs)
 	defer cancel()
 	if err := c.send(ctx, []byte{0x30 | status, c.cfg.BlockSize, st}); err != nil {
-		c.cfg.Logger.Warn("isotp: flow control not sent", "error", err)
+		c.logEntry(report{kind: reportFCNotSent, err: err})
 	}
 }
 
-func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time) {
+func (c *Conn) stopCr() {
+	c.timer.Stop()
+	c.crC = nil
+}
+
+func (c *Conn) startCr() {
+	c.timer.Stop()
+	select {
+	case <-c.timer.C:
+	default:
+	}
+	c.timer.Reset(c.cfg.TimeoutCr)
+	c.crC = c.timer.C
+}
+
+// handle handles f: it changes the reception state and leaves the flow
+// controls to send in c.pend and the calls into application code in
+// c.reports. It makes no such call itself.
+func (c *Conn) handle(f *canbus.Frame) {
 	data := f.Payload()
 	if c.off == 1 {
 		if len(data) < 1 || data[0] != c.cfg.RxAddress {
@@ -424,19 +605,6 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 	}
 	if len(data) < 1 {
 		return
-	}
-	stopCr := func() {
-		timer.Stop()
-		*crC = nil
-	}
-	startCr := func() {
-		timer.Stop()
-		select {
-		case <-timer.C:
-		default:
-		}
-		timer.Reset(c.cfg.TimeoutCr)
-		*crC = timer.C
 	}
 	switch data[0] >> 4 {
 	case pciSF:
@@ -457,11 +625,11 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 		}
 		if c.rxOn {
 			c.rxOn = false
-			stopCr()
-			c.deliver(nil, ErrInterrupted)
+			c.stopCr()
+			c.result(nil, ErrInterrupted)
 		}
 		c.rxStart = time.Now()
-		c.deliver(append([]byte(nil), msg...), nil)
+		c.result(append([]byte(nil), msg...), nil)
 	case pciFF:
 		if len(data) < 2 {
 			return
@@ -480,11 +648,11 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 			if int64(u) > int64(c.cfg.MaxMessageSize) {
 				if c.rxOn {
 					c.rxOn = false
-					stopCr()
-					c.deliver(nil, ErrInterrupted)
+					c.stopCr()
+					c.result(nil, ErrInterrupted)
 				}
-				c.sendFC(fcOverflow)
-				c.deliver(nil, fmt.Errorf("%w: first frame announces %d bytes, MaxMessageSize is %d", ErrTooLarge, u, c.cfg.MaxMessageSize))
+				c.pend.overflow = true
+				c.pend.failure = fmt.Errorf("%w: first frame announces %d bytes, MaxMessageSize is %d", ErrTooLarge, u, c.cfg.MaxMessageSize)
 				return
 			}
 			l = int(u)
@@ -494,12 +662,12 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 		}
 		if c.rxOn {
 			c.rxOn = false
-			stopCr()
-			c.deliver(nil, ErrInterrupted)
+			c.stopCr()
+			c.result(nil, ErrInterrupted)
 		}
 		if l > c.cfg.MaxMessageSize {
-			c.sendFC(fcOverflow)
-			c.deliver(nil, fmt.Errorf("%w: first frame announces %d bytes, MaxMessageSize is %d", ErrTooLarge, l, c.cfg.MaxMessageSize))
+			c.pend.overflow = true
+			c.pend.failure = fmt.Errorf("%w: first frame announces %d bytes, MaxMessageSize is %d", ErrTooLarge, l, c.cfg.MaxMessageSize)
 			return
 		}
 		c.rxStart = time.Now()
@@ -508,19 +676,15 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 		// (up to 4 GiB) length it announces.
 		c.rxBuf = append(make([]byte, 0, min(l, rxPrealloc)), data[hdr:]...)
 		c.rxLen, c.rxSN, c.rxBlock, c.rxOn = l, 1, 0, true
-		for i := 0; i < c.cfg.SendFlowWait; i++ {
-			c.sendFC(fcWait)
-		}
-		c.sendFC(fcCTS)
-		startCr()
+		c.pend = pending{waits: c.cfg.SendFlowWait, cts: true, startCr: true}
 	case pciCF:
 		if !c.rxOn {
 			return
 		}
 		if sn := data[0] & 0x0F; sn != c.rxSN {
 			c.rxOn = false
-			stopCr()
-			c.deliver(nil, fmt.Errorf("%w: got %d, want %d", ErrSequence, sn, c.rxSN))
+			c.stopCr()
+			c.result(nil, fmt.Errorf("%w: got %d, want %d", ErrSequence, sn, c.rxSN))
 			return
 		}
 		need := c.rxLen - len(c.rxBuf)
@@ -528,17 +692,17 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 		c.rxSN = (c.rxSN + 1) & 0x0F
 		if len(c.rxBuf) == c.rxLen {
 			c.rxOn = false
-			stopCr()
-			c.deliver(c.rxBuf, nil)
+			c.stopCr()
+			c.result(c.rxBuf, nil)
 			c.rxBuf = nil
 			return
 		}
 		c.rxBlock++
 		if !c.cfg.ListenOnly && c.cfg.BlockSize > 0 && c.rxBlock == int(c.cfg.BlockSize) {
 			c.rxBlock = 0
-			c.sendFC(fcCTS)
+			c.pend.cts = true
 		}
-		startCr()
+		c.pend.startCr = true
 	case pciFC:
 		if len(data) < 3 {
 			return
@@ -547,7 +711,7 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 		if !c.awaitFC.Load() {
 			// No transfer of this connection waits for a flow control:
 			// a stray or duplicated one must not change the next block.
-			c.cfg.Logger.Debug("isotp: unexpected flow control dropped", "rx", uint32(c.cfg.RxID), "status", fc.status)
+			c.logEntry(report{kind: reportFCStray, status: fc.status})
 			return
 		}
 		// Every flow control counts (a burst of WAITs must reach the
@@ -555,7 +719,7 @@ func (c *Conn) handle(f *canbus.Frame, timer *time.Timer, crC *<-chan time.Time)
 		select {
 		case c.fc <- fc:
 		default:
-			c.cfg.Logger.Warn("isotp: flow control frames dropped", "rx", uint32(c.cfg.RxID))
+			c.logEntry(report{kind: reportFCDropped})
 		}
 	}
 }

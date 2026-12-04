@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canbus"
+	"github.com/otfabric/go-canbus/internal/logguard"
 )
 
 // Endpoint is an ISO-TP connection: the userspace [Conn] or a kernel
@@ -153,6 +154,10 @@ type Config struct {
 	// for Receive (default 16).
 	QueueSize int
 
+	// Logger receives the connection's log entries (nil: none). Its
+	// handler is guarded as the bus guards its logger
+	// ([canbus.WithLogger]): an entry whose handler panics or calls
+	// runtime.Goexit is lost and the connection goes on.
 	Logger  *slog.Logger
 	Metrics Metrics
 }
@@ -173,10 +178,15 @@ type Config struct {
 // goroutine. A callback that closes the connection starts it with
 // "go conn.Close()"; that Close completes once the callback has returned.
 //
-// A callback that does not return normally is stopped where the
-// connection calls it and logged at error level, with the value it ended
-// with and the stack, to Config.Logger; the connection goes on as if the
-// callback had returned.
+// A callback that does not return normally is logged at error level, with
+// the value it ended with (a panic's value, or "runtime.Goexit") and the
+// stack, to Config.Logger. A panic is stopped where the connection calls
+// the callback, and the connection goes on as if the callback had
+// returned. A runtime.Goexit cannot be stopped: on the receiving
+// goroutine the connection goes on, on a new goroutine, as if the
+// callback had returned (the same holds when the bus's Metrics end that
+// goroutine while it sends a flow control); on the goroutine that called
+// Send it ends that goroutine, as it would in the caller's own code.
 type Metrics interface {
 	OnMessageSent(size int, d time.Duration)
 	OnMessageReceived(size int, d time.Duration)
@@ -211,27 +221,41 @@ type guardedMetrics struct {
 	log *slog.Logger
 }
 
-// recovered is deferred around a callback: when the callback does not
-// return normally it logs that and lets the caller go on.
-func (g guardedMetrics) recovered(callback string) {
-	if r := recover(); r != nil {
-		g.log.Error("isotp: callback did not return normally", "callback", callback, "value", r, "stack", string(debug.Stack()))
+// ended is deferred around a callback; returned is set after the call.
+// When the callback does not return normally it logs that: a panic is
+// recovered and the caller goes on; a runtime.Goexit cannot be stopped
+// and goes on ending the goroutine (the receiving goroutine then goes on
+// on a new one, see [Conn.run]).
+func (g guardedMetrics) ended(callback string, returned *bool) {
+	if *returned {
+		return
 	}
+	var v any = "runtime.Goexit"
+	if r := recover(); r != nil {
+		v = r
+	}
+	g.log.Error("isotp: callback did not return normally", "callback", callback, "value", v, "stack", string(debug.Stack()))
 }
 
 func (g guardedMetrics) OnMessageSent(size int, d time.Duration) {
-	defer g.recovered("Metrics.OnMessageSent")
+	returned := false
+	defer g.ended("Metrics.OnMessageSent", &returned)
 	g.m.OnMessageSent(size, d)
+	returned = true
 }
 
 func (g guardedMetrics) OnMessageReceived(size int, d time.Duration) {
-	defer g.recovered("Metrics.OnMessageReceived")
+	returned := false
+	defer g.ended("Metrics.OnMessageReceived", &returned)
 	g.m.OnMessageReceived(size, d)
+	returned = true
 }
 
 func (g guardedMetrics) OnError(op string, err error) {
-	defer g.recovered("Metrics.OnError")
+	returned := false
+	defer g.ended("Metrics.OnError", &returned)
 	g.m.OnError(op, err)
+	returned = true
 }
 
 // withDefaults validates the configuration and fills defaults.
@@ -294,6 +318,8 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(discard{})
+	} else {
+		c.Logger = logguard.Logger(c.Logger, "isotp")
 	}
 	if c.Metrics == nil {
 		c.Metrics = NopMetrics{}

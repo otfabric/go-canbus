@@ -160,6 +160,10 @@ type Config struct {
 	// for Receive (default 16).
 	QueueSize int
 
+	// Logger receives the connection's log entries (nil: none). Its
+	// handler is guarded as the bus guards its logger
+	// ([canbus.WithLogger]): an entry whose handler panics or calls
+	// runtime.Goexit is lost and the connection goes on.
 	Logger  *slog.Logger
 	Metrics Metrics
 }
@@ -183,7 +187,17 @@ type Conn struct {
 	// sem is held by the one Send in progress; a channel rather than a
 	// mutex so that a Send waiting for it follows its context and Close.
 
-	// Reception state, owned by the reader goroutine.
+	// Reception state, owned by the receiving goroutine and kept across
+	// the goroutines that run it (see run).
+
+	// N_Cr
+	// timer.C while N_Cr runs
+	// the steps of the current frame still to take
+	// the calls into Metrics and the logger still to make
+	// the next report to make
+	// the subscription ended and that was reported
+	// Metrics are not NopMetrics
+	// a Logger is configured
 
 }
 ```
@@ -250,7 +264,7 @@ Where they are called: OnMessageReceived and OnError for "receive" on the gorout
 
 A callback on the receiving goroutine may send a message that fits a single frame. It must not send a longer one (the flow control it waits for is read by the goroutine the callback runs on), call Receive without a deadline, or call [Conn.Close](#func-conn-close): Close waits for that goroutine. A callback that closes the connection starts it with "go conn.Close()"; that Close completes once the callback has returned.
 
-A callback that does not return normally is stopped where the connection calls it and logged at error level, with the value it ended with and the stack, to Config.Logger; the connection goes on as if the callback had returned.
+A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to Config.Logger. A panic is stopped where the connection calls the callback, and the connection goes on as if the callback had returned. A runtime.Goexit cannot be stopped: on the receiving goroutine the connection goes on, on a new goroutine, as if the callback had returned (the same holds when the bus's Metrics end that goroutine while it sends a flow control); on the goroutine that called Send it ends that goroutine, as it would in the caller's own code.
 
 ### type NopMetrics
 

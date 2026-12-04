@@ -158,6 +158,8 @@ type Bus struct {
 	// t, when it carries CAN XL
 
 	// metrics, when it observes CAN XL
+	// metrics are not NopMetrics: the reader reports to them
+	// a logger is configured: the reader logs to it
 
 	// closed when the reader has stopped
 
@@ -165,6 +167,8 @@ type Bus struct {
 	// why the reader stopped
 
 	// WithStartOnSubscribe
+
+	// the state of the reader goroutine
 
 }
 ```
@@ -820,7 +824,7 @@ Where they are called: OnFrameReceived, OnXLFrameReceived, OnDrop, OnQueue, OnEr
 
 A callback may call the other methods of the bus and of its subscriptions (Stats, State, Subscribe, Send, a subscription's Close). It must not call [Bus.Close](#func-bus-close): Close waits for the reader goroutine, which waits for the callback. A callback that closes the bus starts it with "go bus.Close()"; that Close completes once the callback has returned.
 
-A callback that does not return normally is stopped where the bus calls it and logged at error level, with the value it ended with and the stack, to the logger of the bus ([WithLogger](#func-withlogger)); the bus goes on as if the callback had returned.
+A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to the logger of the bus ([WithLogger](#func-withlogger)). A panic is stopped where the bus calls the callback, and the bus goes on as if the callback had returned. A runtime.Goexit cannot be stopped: on the reader goroutine the bus goes on, on a new reader goroutine, as if the callback had returned (the frame is delivered, no subscription ends, [Bus.Err](#func-bus-err) stays nil); on the goroutine that called Send it ends that goroutine, as it would in the caller's own code, after the frame was handed to the transport.
 
 ### type Namer
 
@@ -955,6 +959,8 @@ func WithLogger(l *slog.Logger) Option
 ```
 
 WithLogger logs bus events (state changes, receive errors, drops) to l. A nil logger, the default, logs nothing.
+
+The bus guards l's handler: an entry whose handler panics is lost, the failure is reported once more through the handler (dropped when that panics too), and the bus goes on. A handler that calls runtime.Goexit on the reader goroutine loses the entry, and the bus goes on on a new reader goroutine, as for a [Metrics](#type-metrics) callback.
 
 #### func WithMetrics
 

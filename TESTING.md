@@ -139,7 +139,18 @@ flush on `Close`: neither is long-lived in the sense of the matrix.
 | L16 Close racing reconnect | n/a: no reconnect | n/a | n/a | n/a | n/a | n/a |
 
 Callbacks that do not return normally are covered by
-`TestCallbackFailureLogged` in `canbus` and `isotp`.
+`TestCallbackFailureLogged` in `canbus` and `isotp` (panics), and, for
+row C10 of otfabric/engineering `standards/concurrency.md` (policy 1.8),
+by the Goexit and log handler tests: `TestReaderCallbackGoexit`,
+`TestSendCallbackGoexit`, `TestLogHandlerFailure`,
+`TestLogHandlerEnabledFails`, `TestTransportGoexit`,
+`TestDropCounterGoexit` (`canbus`), `TestReceiveCallbackGoexit`,
+`TestFlowControlSendGoexit`, `TestReceiveOverflowGoexit`,
+`TestLoggerFailure` (`isotp`), and `internal/logguard`. Each runs in a
+`testing/synctest` bubble, so a reader goroutine left behind after
+`Close` fails it. Row C12: `TestReaderAllocations` (the reader receives,
+delivers to two subscriptions and reports a frame without allocating,
+with no `Metrics` and with guarded ones).
 
 ## Recorded vehicle traffic
 
