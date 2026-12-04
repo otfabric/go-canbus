@@ -5,6 +5,47 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.11.3
+
+**Date:** 2026-12-04
+**Previous release:** v0.11.2
+
+### Summary
+
+Code the bus reader calls can no longer stop the bus silently or end the
+process: a `runtime.Goexit` in a `Metrics` callback, in the logger's
+handler or in an application `Transport` leaves the bus running, and a
+logger handler that panics loses its entry instead of ending the process.
+The same holds for the receiving goroutine of `isotp.Conn`. This restores
+the documented behaviour ("the bus goes on as if the callback had
+returned") and adds no exported identifier.
+
+Policy 1.8 review (otfabric/engineering `audit/reviews/policy-1.8/go-canbus.md`):
+this release closes CANB-2. CANB-1 (per-frame `Metrics` and logging on the
+shared reader), CANB-3 (`Close` waits without bound for callbacks and
+transports), CANB-4 (the `Block` overflow policy) and CANB-5 (the C matrix
+in TESTING.md) stay open; the repository's policy pin is unchanged.
+
+### Fixed
+
+- `canbus`: a `Metrics` callback on the reader goroutine that called `runtime.Goexit` ended the reader: every subscription ended with `ErrClosed` although nobody closed the bus, and `Bus.Err` stayed nil. The reader now keeps its state in the `Bus` and marks each call into application code made before it makes it; when such a call ends the goroutine, a new reader goroutine goes on after it, so the frame still reaches every subscription and the next frames are read. The `Goexit` is logged like a panic, with the value `runtime.Goexit` and the stack.
+- `canbus`: a handler of the `WithLogger` logger that panicked ended the process (on the reader goroutine, also while it reported a failed `Metrics` callback). The handler is now guarded: the entry is lost, the failure is reported once more through the handler (`canbus: log handler did not return normally`), and the bus goes on. A handler that calls `runtime.Goexit` on the reader loses the entry and the reader goes on as above.
+- `canbus`: an application `Transport` whose `Receive` or `DropCounter.Drops` calls `runtime.Goexit` no longer ends the bus: it counts as a failed receive (`Stats().RxFailure`, `OnError` for `receive`, a log entry), and the reader goes on after its back-off.
+- `isotp`: the same for `Conn`'s receiving goroutine: a `Metrics` callback or a `Config.Logger` handler that called `runtime.Goexit` stopped reception for good, and a handler that panicked ended the process. The flow controls a frame needs are sent through the bus, whose `Metrics` may end the goroutine too: each is marked sent before it is sent, so a reception goes on with the next flow control, N_Cr and the message.
+
+### Changed
+
+- `canbus`, `isotp`: on the goroutine that called `Send`, a `runtime.Goexit` in `OnFrameSent`, `OnXLFrameSent`, `OnMessageSent` or `OnError` for `send` is now logged; it still ends that goroutine, as in the caller's own code (documented on `Metrics`).
+- `canbus`: the reader makes its `Metrics` and log calls for a frame after it has updated the counters and the state for that frame and, per subscription, after it has queued the frame; their order is unchanged, and `OnFrameReceived` is still made before the frame is delivered to the subscriptions.
+
+### Tests
+
+- C10 of otfabric/engineering `standards/concurrency.md`: `TestReaderCallbackGoexit`, `TestSendCallbackGoexit`, `TestLogHandlerFailure`, `TestLogHandlerEnabledFails`, `TestTransportGoexit`, `TestDropCounterGoexit` (`canbus`); `TestReceiveCallbackGoexit`, `TestFlowControlSendGoexit`, `TestReceiveOverflowGoexit`, `TestLoggerFailure` (`isotp`); `internal/logguard`. In `testing/synctest` bubbles: a reader goroutine left after `Close` fails them. Each fails on v0.11.2.
+- C12: `TestReaderAllocations`: the reader receives, delivers to two subscriptions and reports a frame without allocating, with no `Metrics` and with guarded ones.
+- The reader's other reports: `TestBusDropsLogged`, `TestRepeatedErrorStateReportedOnce` (`canbus`); `TestReceiveQueueFullLogged`, `TestFlowControlNotSentLogged`, `TestFlowControlsBeyondBufferLogged`, `TestEscapedFirstFrameTooLargeInterrupts`, `TestBusEndDeliversQueuedFrames`, `TestResumeFinishesExpiry` (`isotp`).
+
+---
+
 ## v0.11.2
 
 **Date:** 2026-11-29

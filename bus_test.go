@@ -430,6 +430,63 @@ func TestBusTransportFailures(t *testing.T) {
 	}
 }
 
+// TestBusDropsLogged: frames the transport reports lost are logged when
+// the bus has a logger and no Metrics.
+func TestBusDropsLogged(t *testing.T) {
+	leakcheck.Check(t)
+	ft := &failingTransport{closed: make(chan struct{})}
+	var logs strings.Builder
+	var lmu sync.Mutex
+	b, err := canbus.NewBus(ft, canbus.WithLogger(slog.New(slog.NewTextHandler(lockedWriter{&lmu, &logs}, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		lmu.Lock()
+		defer lmu.Unlock()
+		return strings.Contains(logs.String(), "canbus: frames lost")
+	})
+	b.Close()
+	if b.Stats().Dropped == 0 {
+		t.Fatal("drops not counted")
+	}
+}
+
+// TestRepeatedErrorStateReportedOnce: an error frame that reports the
+// state the bus is already in changes nothing and is not reported as a
+// state change.
+func TestRepeatedErrorStateReportedOnce(t *testing.T) {
+	ctx := ctxT(t)
+	vb := virtual.New(virtual.Config{Name: "r0"})
+	defer vb.Close()
+	p, _ := vb.Open(virtual.WithFilters(canbus.FilterSet{ErrorMask: canbus.ErrClassAll}))
+	m := &countingMetrics{}
+	b, err := canbus.NewBus(p, canbus.WithMetrics(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	warning := canbus.ErrorInfo{Class: canbus.ErrClassController, Controller: canbus.CtrlTxWarning}
+	for _, info := range []canbus.ErrorInfo{warning, warning, {Class: canbus.ErrClassController, Controller: canbus.CtrlActive}} {
+		if err := vb.InjectError(ctx, info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The frames are handled in order: active means both warnings were.
+	waitFor(t, func() bool { return b.Stats().RxErrors == 3 && b.State() == canbus.StateActive })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	warnings := 0
+	for _, s := range m.states {
+		if strings.HasSuffix(s, ">warning") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("state changes %v: want one to warning", m.states)
+	}
+}
+
 // TestBusStress runs concurrent senders, consumers and subscription churn
 // and checks that no frame is lost or reordered per sender. Run with -race.
 func TestBusStress(t *testing.T) {

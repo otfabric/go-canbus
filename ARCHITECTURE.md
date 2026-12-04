@@ -120,7 +120,13 @@ interface (frames/bytes sent and received, drops by reason, queue depth,
 errors, state changes; `isotp.Metrics` for ISO-TP messages); embed
 `NopMetrics`. The callbacks of received frames run on the reader goroutine
 of the bus: they may call the bus, they start a `Close` with `go`, and
-one that does not return normally is stopped and logged
+one that does not return normally is logged and the bus goes on. The
+reader keeps its state in the `Bus` and records each call into
+application code (`Metrics`, the logger, an application `Transport`)
+before it makes it, so after a `runtime.Goexit` in that code a new
+reader goroutine goes on after the call; the logger's handler is guarded
+against panics (`internal/logguard`). `isotp.Conn` does the same on its
+receiving goroutine
 ([OBSERVABILITY.md](OBSERVABILITY.md#the-callback-contract)).
 
 ## Package `socketcan` (Linux)

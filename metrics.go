@@ -81,10 +81,16 @@ func (s State) String() string {
 // with "go bus.Close()"; that Close completes once the callback has
 // returned.
 //
-// A callback that does not return normally is stopped where the bus calls
-// it and logged at error level, with the value it ended with and the
-// stack, to the logger of the bus ([WithLogger]); the bus goes on as if
-// the callback had returned.
+// A callback that does not return normally is logged at error level, with
+// the value it ended with (a panic's value, or "runtime.Goexit") and the
+// stack, to the logger of the bus ([WithLogger]). A panic is stopped where
+// the bus calls the callback, and the bus goes on as if the callback had
+// returned. A runtime.Goexit cannot be stopped: on the reader goroutine
+// the bus goes on, on a new reader goroutine, as if the callback had
+// returned (the frame is delivered, no subscription ends, [Bus.Err] stays
+// nil); on the goroutine that called Send it ends that goroutine, as it
+// would in the caller's own code, after the frame was handed to the
+// transport.
 type Metrics interface {
 	// OnFrameSent is called after a frame was handed to the transport.
 	OnFrameSent(iface string, f *Frame)
@@ -123,42 +129,65 @@ type guardedMetrics struct {
 	log *slog.Logger
 }
 
-// recovered is deferred around a callback: when the callback does not
-// return normally it logs that and lets the caller go on.
-func (g guardedMetrics) recovered(callback string) {
-	if r := recover(); r != nil {
-		g.log.Error("canbus: callback did not return normally", "callback", callback, "value", r, "stack", string(debug.Stack()))
+// goexit is the value logged for a callback that called runtime.Goexit.
+const goexit = "runtime.Goexit"
+
+// ended is deferred around a callback; returned is set after the call.
+// When the callback does not return normally it logs that: a panic is
+// recovered and the caller goes on; a runtime.Goexit cannot be stopped
+// and goes on ending the goroutine (the bus reader then goes on on a new
+// one, see [Bus.run]).
+func (g guardedMetrics) ended(callback string, returned *bool) {
+	if *returned {
+		return
 	}
+	var v any = goexit
+	if r := recover(); r != nil {
+		v = r
+	}
+	g.log.Error("canbus: callback did not return normally", "callback", callback, "value", v, "stack", string(debug.Stack()))
 }
 
 func (g guardedMetrics) OnFrameSent(iface string, f *Frame) {
-	defer g.recovered("Metrics.OnFrameSent")
+	returned := false
+	defer g.ended("Metrics.OnFrameSent", &returned)
 	g.m.OnFrameSent(iface, f)
+	returned = true
 }
 
 func (g guardedMetrics) OnFrameReceived(iface string, f *Frame) {
-	defer g.recovered("Metrics.OnFrameReceived")
+	returned := false
+	defer g.ended("Metrics.OnFrameReceived", &returned)
 	g.m.OnFrameReceived(iface, f)
+	returned = true
 }
 
 func (g guardedMetrics) OnDrop(iface string, reason DropReason, n uint64) {
-	defer g.recovered("Metrics.OnDrop")
+	returned := false
+	defer g.ended("Metrics.OnDrop", &returned)
 	g.m.OnDrop(iface, reason, n)
+	returned = true
 }
 
 func (g guardedMetrics) OnError(iface, op string, err error) {
-	defer g.recovered("Metrics.OnError")
+	returned := false
+	defer g.ended("Metrics.OnError", &returned)
 	g.m.OnError(iface, op, err)
+	returned = true
 }
 
 func (g guardedMetrics) OnQueue(iface string, depth, capacity int) {
-	defer g.recovered("Metrics.OnQueue")
+	returned := false
+	defer g.ended("Metrics.OnQueue", &returned)
 	g.m.OnQueue(iface, depth, capacity)
+	returned = true
 }
 
 func (g guardedMetrics) OnStateChange(iface string, from, to State) {
-	defer g.recovered("Metrics.OnStateChange")
+	returned := false
+	defer g.ended("Metrics.OnStateChange", &returned)
 	g.m.OnStateChange(iface, from, to)
+	returned = true
 }
 
 // guardedXLMetrics is guardedMetrics for a Metrics that is an XLMetrics.
@@ -168,13 +197,17 @@ type guardedXLMetrics struct {
 }
 
 func (g guardedXLMetrics) OnXLFrameSent(iface string, x *XLFrame) {
-	defer g.recovered("XLMetrics.OnXLFrameSent")
+	returned := false
+	defer g.ended("XLMetrics.OnXLFrameSent", &returned)
 	g.x.OnXLFrameSent(iface, x)
+	returned = true
 }
 
 func (g guardedXLMetrics) OnXLFrameReceived(iface string, x *XLFrame) {
-	defer g.recovered("XLMetrics.OnXLFrameReceived")
+	returned := false
+	defer g.ended("XLMetrics.OnXLFrameReceived", &returned)
 	g.x.OnXLFrameReceived(iface, x)
+	returned = true
 }
 
 // NopMetrics is a [Metrics] that does nothing. Embed it in your own type.
