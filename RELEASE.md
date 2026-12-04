@@ -42,6 +42,7 @@ in TESTING.md) stay open; the repository's policy pin is unchanged.
 
 - C10 of otfabric/engineering `standards/concurrency.md`: `TestReaderCallbackGoexit`, `TestSendCallbackGoexit`, `TestLogHandlerFailure`, `TestLogHandlerEnabledFails`, `TestTransportGoexit`, `TestDropCounterGoexit` (`canbus`); `TestReceiveCallbackGoexit`, `TestFlowControlSendGoexit`, `TestReceiveOverflowGoexit`, `TestLoggerFailure` (`isotp`); `internal/logguard`. In `testing/synctest` bubbles: a reader goroutine left after `Close` fails them. Each fails on v0.11.2.
 - C12: `TestReaderAllocations`: the reader receives, delivers to two subscriptions and reports a frame without allocating, with no `Metrics` and with guarded ones.
+- The reader's other reports: `TestBusDropsLogged`, `TestRepeatedErrorStateReportedOnce` (`canbus`); `TestReceiveQueueFullLogged`, `TestFlowControlNotSentLogged`, `TestFlowControlsBeyondBufferLogged`, `TestEscapedFirstFrameTooLargeInterrupts`, `TestBusEndDeliversQueuedFrames`, `TestResumeFinishesExpiry` (`isotp`).
 
 ---
 

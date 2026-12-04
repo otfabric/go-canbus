@@ -582,12 +582,9 @@ func (c *Conn) stopCr() {
 	c.crC = nil
 }
 
+// startCr (re)starts N_Cr. Reset discards an expiry not yet received
+// (Go 1.23 timers; go.mod requires a later Go).
 func (c *Conn) startCr() {
-	c.timer.Stop()
-	select {
-	case <-c.timer.C:
-	default:
-	}
 	c.timer.Reset(c.cfg.TimeoutCr)
 	c.crC = c.timer.C
 }
