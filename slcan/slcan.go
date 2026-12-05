@@ -497,11 +497,8 @@ func (c *Conn) sendClose(deadline time.Time) error {
 			timed = nil
 			t.Reset(time.Until(deadline)) // the deadline ends the write: wait for it, but not without bound
 		case <-t.C:
-			if !call.Abandon() { // it returned meanwhile
-				<-written
-				return perr
-			}
-			return nil // rw.Close below ends it, or it is counted until it returns
+			call.Abandon() // rw.Close below ends it, or it is counted until it returns
+			return nil
 		}
 	}
 }

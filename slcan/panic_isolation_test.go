@@ -198,3 +198,52 @@ func TestCloseReportsStepNotWaitedFor(t *testing.T) {
 		}
 	})
 }
+
+// TestClosePanicsJoined: when both the closing write and the device's
+// Close panic, Close returns both.
+func TestClosePanicsJoined(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dev := &hookDevice{appDevice: newAppDevice()}
+		dev.closing = func() {
+			_ = dev.appDevice.Close()
+			panic("device Close panics")
+		}
+		c, err := New(dev, Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev.deadline = func() { panic("device SetWriteDeadline panics") }
+		err = c.Close()
+		if err == nil || !strings.Contains(err.Error(), "closing write panicked: device SetWriteDeadline panics") ||
+			!strings.Contains(err.Error(), "the device's Close panicked: device Close panics") {
+			t.Errorf("Close: %v, want both panics", err)
+		}
+	})
+}
+
+// TestPolledCloseReportsPanicAfterReadError: on a polled device (a serial
+// port) whose reader already ended with a read error, errors of closing
+// the device are not reported, but a panic of its Close is.
+func TestPolledCloseReportsPanicAfterReadError(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			dev := &hookDevice{appDevice: newAppDevice()}
+			dev.readErr = errors.New("device gone")
+			dev.closing = func() {
+				_ = dev.appDevice.Close()
+				if panics {
+					panic("device Close panics")
+				}
+			}
+			c, err := newConn(dev, Config{NoCommands: true}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait() // the reader ended with the read error
+			err = c.Close()
+			if got := err != nil && strings.Contains(err.Error(), "device Close panics"); got != panics {
+				t.Errorf("panics %v: Close returned %v", panics, err)
+			}
+		})
+	}
+}

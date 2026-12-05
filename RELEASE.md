@@ -69,7 +69,7 @@ for them the changes take effect only if such a device panics.
 
 Each fails on v0.13.0 by logic (with the test seam `testHookEmptyTake` added for the end-of-queue test):
 
-- C10: `TestC10TransportClosePanicRecovered`, `TestC10TransportPanicEndsBus` (now also `StateDown`) (`canbus`); `TestC10FlowControlSendPanicRecovered` (`isotp`); `TestC10DeviceReadPanicRecovered`, `TestC10DeviceReadGoexitCause`, `TestC10DeviceClosePanicRecovered`, `TestC10ClosingWritePanicRecovered`, `TestClosingWritePanicAfterAbandon` (`slcan`). The panic tests run their scenario in a child process first (`internal/isolated`), then in the test's process.
+- C10: `TestC10TransportClosePanicRecovered`, `TestC10TransportPanicEndsBus` (now also `StateDown`) (`canbus`); `TestC10FlowControlSendPanicRecovered` (`isotp`); `TestC10DeviceReadPanicRecovered`, `TestC10DeviceReadGoexitCause`, `TestC10DeviceClosePanicRecovered`, `TestC10ClosingWritePanicRecovered`, `TestClosingWritePanicAfterAbandon`, `TestClosePanicsJoined`, `TestPolledCloseReportsPanicAfterReadError` (`slcan`). The panic tests run their scenario in a child process first (`internal/isolated`), then in the test's process.
 - C11: `TestCloseWaitsForWriteDeadline` (now exactly `AbandonedTotal` 1), `TestCloseReportsStepNotWaitedFor` (`slcan`); `TestRun` (`internal/observe`: a panic in time and after the abandonment).
 - Loss attribution: `TestSkippedFrameKeepsLossAnnouncement` and `TestSkippedLossKeptAcrossEndedReceive` (`Receive` and `ReceiveXL`); `TestReceiveTakesFrameQueuedBeforeEnd` (CAN and `WithXL`, with the reader's two steps run deterministically through the seam).
 - `TestC11CloseBoundedWithStuckTransport` and `slcan`'s `TestC11CloseBoundedWithHeldDevice` expect the grace after a `Close` that spent the timeout.

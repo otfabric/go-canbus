@@ -1120,11 +1120,7 @@ func (s *Subscription) keepLost(n uint64) {
 		return
 	}
 	s.qmu.Lock()
-	if s.raw.Load() {
-		s.carry.Add(n)
-	} else {
-		s.pending += n
-	}
+	s.pending += n // take adds it to the next value, also once Frames was called
 	s.qmu.Unlock()
 }
 
