@@ -191,8 +191,9 @@ func TestC11CloseCountsReaderInTransportError(t *testing.T) {
 // TestC10TransportPanicEndsBus (C10): a panic in the transport's Receive,
 // or in the Is method of its receive error, does not end the process. The
 // bus counts a failed receive, reports it to OnError and the logger, and
-// ends: its subscriptions end with an error naming the panic, as does
-// Err. A panic in a Receive that Close abandoned ends only that reader.
+// ends: its state is StateDown, and its subscriptions end with an error
+// naming the panic, as does Err. A panic in a Receive that Close
+// abandoned ends only that reader.
 func TestC10TransportPanicEndsBus(t *testing.T) {
 	for _, where := range []string{"Receive", "error Is"} {
 		t.Run(where, func(t *testing.T) {
@@ -218,6 +219,9 @@ func TestC10TransportPanicEndsBus(t *testing.T) {
 				case <-b.Done():
 				default:
 					t.Fatal("the bus runs on after its transport panicked")
+				}
+				if st := b.State(); st != canbus.StateDown {
+					t.Errorf("State %v after the transport panicked, want %v", st, canbus.StateDown)
 				}
 				for name, err := range map[string]error{"Err": b.Err(), "subscription": s.Err()} {
 					if err == nil || !strings.Contains(err.Error(), "panicked") || !strings.Contains(err.Error(), "panics") {

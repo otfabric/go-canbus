@@ -225,9 +225,9 @@ NewBus starts a bus on t. The reader goroutine starts at once and keeps draining
 func (b *Bus) Close() error
 ```
 
-Close stops the reader, closes every subscription and the transport, and delivers the observations still queued. It waits for each at most until the close timeout ([WithCloseTimeout](#func-withclosetimeout)) after it started: a transport's Close or Receive (a method of the error Receive returned included), or a [Metrics](#type-metrics) callback or log handler, that has not returned by then is abandoned (counted in [Stats](#type-stats).Abandoned until it returns and in [Stats](#type-stats).AbandonedTotal; nothing the bus does depends on its result), and the observations still queued are dropped and counted.
+Close stops the reader, closes every subscription and the transport, and delivers the observations still queued. It waits for each at most until the close timeout ([WithCloseTimeout](#func-withclosetimeout)) after it started, and gives the reader and the observations each at least a grace of 50 ms after the transport's Close, so Close returns at most 100 ms after the close timeout. A transport's Close or Receive (a method of the error Receive returned included), or a [Metrics](#type-metrics) callback or log handler, that has not returned by then is abandoned (counted in [Stats](#type-stats).Abandoned until it returns and in [Stats](#type-stats).AbandonedTotal; nothing the bus does depends on its result), and the observations still queued are dropped and counted.
 
-Close returns the error of the transport's Close, or an error wrapping ErrTimeout when that Close did not return in time. Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. Blocked Send calls and the blocked Receive calls of the subscriptions return ErrClosed. A callback may call Close; that Close waits for the observation goroutine, which runs the callback, so it returns at the close timeout and counts the callback as abandoned until it returns.
+Close returns the error of the transport's Close, an error naming the panic when that Close panicked (recovered, and logged), or an error wrapping ErrTimeout when it did not return in time. Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. Blocked Send calls and the blocked Receive calls of the subscriptions return ErrClosed. A callback may call Close; that Close waits for the observation goroutine, which runs the callback, so it returns at the close timeout and counts the callback as abandoned until it returns.
 
 #### func (Bus) Done
 
@@ -675,8 +675,11 @@ type Frame struct {
 	// arrived just before or after this frame. Under [DropOldest] the
 	// receive methods announce the frames discarded on the frame that
 	// follows them; a frame read from [Subscription.Frames] carries them
-	// on the next frame queued after them. Zero means no loss was seen.
-	// It is ignored when sending.
+	// on the next frame queued after them. On a subscription opened
+	// [WithXL] it counts the lost frames of both kinds (CAN and CAN FD,
+	// and CAN XL), also when read with [Subscription.Receive] or
+	// [Subscription.ReceiveXL], which skip the other kind. Zero means no
+	// loss was seen. It is ignored when sending.
 	LostBefore uint64
 }
 ```
@@ -994,7 +997,7 @@ Option configures a [Bus](#type-bus).
 func WithCloseTimeout(d time.Duration) Option
 ```
 
-WithCloseTimeout bounds [Bus.Close](#func-bus-close) (default DefaultCloseTimeout): how long it waits for the transport's Close, for the reader and for the observations still queued. d must be positive and at most MaxCloseTimeout.
+WithCloseTimeout bounds [Bus.Close](#func-bus-close) (default DefaultCloseTimeout): how long it waits for the transport's Close, for the reader and for the observations still queued; the reader and the observations each get at least a grace of 50 ms after the transport's Close. d must be positive and at most MaxCloseTimeout.
 
 #### func WithInterfaceName
 
@@ -1310,7 +1313,7 @@ A frame read from the channel is the frame as queued: under DropOldest, once Fra
 func (s *Subscription) Receive(ctx context.Context) (Frame, error)
 ```
 
-Receive returns the next frame. It returns the context's error when ctx ends first, and, once the queue is empty, ErrClosed after Close or the error that stopped the bus. On a subscription opened [WithXL](#func-withxl) it skips CAN XL frames: use [Subscription.ReceiveAny](#func-subscription-receiveany).
+Receive returns the next frame. It returns the context's error when ctx ends first, and, once the queue is empty, ErrClosed after Close or the error that stopped the bus. On a subscription opened [WithXL](#func-withxl) it skips CAN XL frames (use [Subscription.ReceiveAny](#func-subscription-receiveany)); the frame it returns then counts in LostBefore the frames of both kinds lost before it, those announced on the frames it skipped included.
 
 #### func (Subscription) ReceiveAny
 
@@ -1326,7 +1329,7 @@ ReceiveAny returns the next frame of any kind, in the order the bus received the
 func (s *Subscription) ReceiveXL(ctx context.Context) (XLFrame, error)
 ```
 
-ReceiveXL returns the next CAN XL frame of a subscription opened [WithXL](#func-withxl), like [Subscription.Receive](#func-subscription-receive), skipping CAN and CAN FD frames. Without WithXL it returns ErrUnsupported.
+ReceiveXL returns the next CAN XL frame of a subscription opened [WithXL](#func-withxl), like [Subscription.Receive](#func-subscription-receive), skipping CAN and CAN FD frames; the frame it returns counts in LostBefore the frames of both kinds lost before it, those announced on the frames it skipped included. Without WithXL it returns ErrUnsupported.
 
 #### func (Subscription) Received
 
@@ -1411,8 +1414,11 @@ type XLFrame struct {
 	// arrived just before or after this frame. Under [DropOldest] the
 	// receive methods announce the frames discarded on the frame that
 	// follows them; a frame read from [Subscription.Frames] carries them
-	// on the next frame queued after them. Zero means no loss was seen.
-	// It is ignored when sending.
+	// on the next frame queued after them. On a subscription opened
+	// [WithXL] it counts the lost frames of both kinds (CAN and CAN FD,
+	// and CAN XL), also when read with [Subscription.Receive] or
+	// [Subscription.ReceiveXL], which skip the other kind. Zero means no
+	// loss was seen. It is ignored when sending.
 	LostBefore uint64
 }
 ```

@@ -4,8 +4,10 @@ package canbus_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/otfabric/go-canbus"
 )
@@ -100,4 +102,167 @@ func TestFramesAnnouncesLossOnTheNextFrameQueued(t *testing.T) {
 			t.Errorf("frames %v announce %d lost, Dropped %d; want 3 and 4 announcing 2", ids, total, s.Dropped())
 		}
 	})
+}
+
+// xlScript is an application XLTransport whose ReceiveAny returns the
+// frames the test queues, of either kind.
+type xlScript struct {
+	items  chan xlItem
+	closed chan struct{}
+	once   sync.Once
+}
+
+type xlItem struct {
+	f  canbus.Frame
+	x  canbus.XLFrame
+	xl bool
+}
+
+func newXLScript() *xlScript {
+	return &xlScript{items: make(chan xlItem, 16), closed: make(chan struct{})}
+}
+
+func (s *xlScript) Send(context.Context, *canbus.Frame) error     { return nil }
+func (s *xlScript) SendXL(context.Context, *canbus.XLFrame) error { return nil }
+
+func (s *xlScript) ReceiveAny(ctx context.Context, f *canbus.Frame, x *canbus.XLFrame) (bool, error) {
+	select {
+	case it := <-s.items:
+		if it.xl {
+			*x = it.x
+		} else {
+			*f = it.f
+		}
+		return it.xl, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-s.closed:
+		return false, canbus.ErrClosed
+	}
+}
+
+func (s *xlScript) Receive(ctx context.Context, f *canbus.Frame) error {
+	for {
+		var x canbus.XLFrame
+		xl, err := s.ReceiveAny(ctx, f, &x)
+		if err != nil || !xl {
+			return err
+		}
+	}
+}
+
+func (s *xlScript) Close() error { s.once.Do(func() { close(s.closed) }); return nil }
+
+func (s *xlScript) frame(n int, xl bool) {
+	if xl {
+		s.items <- xlItem{xl: true, x: canbus.XLFrame{Priority: uint16(n), SDT: 1, Data: []byte{byte(n)}}}
+		return
+	}
+	f, _ := canbus.NewStandard(canbus.ID(n), []byte{byte(n)})
+	s.items <- xlItem{f: f}
+}
+
+// TestSkippedFrameKeepsLossAnnouncement: on a subscription opened WithXL,
+// Receive skips CAN XL frames and ReceiveXL skips CAN frames. A loss
+// announced on a skipped frame moves to the frame returned: one frame of
+// the reader's kind, then two of the other kind, into a queue of 2
+// (DropOldest) lose the first; the next frame of the reader's kind says
+// so.
+func TestSkippedFrameKeepsLossAnnouncement(t *testing.T) {
+	for _, xlReader := range []bool{true, false} {
+		name := "Receive"
+		if xlReader {
+			name = "ReceiveXL"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tr := newXLScript()
+				b, err := canbus.NewBus(tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer b.Close()
+				s, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(2)) // DropOldest
+				tr.frame(1, xlReader)
+				tr.frame(2, !xlReader)
+				tr.frame(3, !xlReader)
+				synctest.Wait()
+				type got struct {
+					lost uint64
+					err  error
+				}
+				res := make(chan got, 1)
+				go func() {
+					if xlReader {
+						x, err := s.ReceiveXL(context.Background())
+						res <- got{x.LostBefore, err}
+					} else {
+						f, err := s.Receive(context.Background())
+						res <- got{f.LostBefore, err}
+					}
+				}()
+				synctest.Wait()
+				tr.frame(4, xlReader)
+				r := <-res
+				if r.err != nil {
+					t.Fatal(r.err)
+				}
+				if s.Dropped() != 1 || r.lost != 1 {
+					t.Errorf("%s: frame 1 of its kind was discarded (Dropped %d) and the next frame it returns reports LostBefore %d, want 1",
+						name, s.Dropped(), r.lost)
+				}
+			})
+		})
+	}
+}
+
+// TestSkippedLossKeptAcrossEndedReceive: a receive that skipped a frame
+// carrying a loss and then ends with its context's error keeps the loss
+// for the next frame it returns.
+func TestSkippedLossKeptAcrossEndedReceive(t *testing.T) {
+	for _, xlReader := range []bool{true, false} {
+		name := "Receive"
+		if xlReader {
+			name = "ReceiveXL"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tr := newXLScript()
+				b, err := canbus.NewBus(tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer b.Close()
+				s, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(2)) // DropOldest
+				tr.frame(1, xlReader)
+				tr.frame(2, !xlReader)
+				tr.frame(3, !xlReader)
+				synctest.Wait()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				var lost uint64
+				if xlReader {
+					_, err = s.ReceiveXL(ctx)
+				} else {
+					_, err = s.Receive(ctx)
+				}
+				cancel()
+				if err == nil {
+					t.Fatal("a receive with nothing of its kind queued returned a frame")
+				}
+				tr.frame(4, xlReader)
+				if xlReader {
+					var x canbus.XLFrame
+					x, err = s.ReceiveXL(context.Background())
+					lost = x.LostBefore
+				} else {
+					var f canbus.Frame
+					f, err = s.Receive(context.Background())
+					lost = f.LostBefore
+				}
+				if err != nil || lost != 1 {
+					t.Errorf("XL reader %v: the frame after an ended receive reports LostBefore %d (%v), want 1", xlReader, lost, err)
+				}
+			})
+		})
+	}
 }

@@ -54,8 +54,12 @@ func TestC11CloseBoundedWithHeldDevice(t *testing.T) {
 			<-rw.in
 			start := time.Now()
 			err = c.Close()
-			if d := time.Since(start); d != CloseTimeout {
-				t.Errorf("Close took %v", d)
+			took := CloseTimeout
+			if holdClose {
+				took += 50 * time.Millisecond // the reader's grace after a device Close that spent the timeout
+			}
+			if d := time.Since(start); d != took {
+				t.Errorf("Close took %v, want %v", d, took)
 			}
 			want := uint64(1)
 			if holdClose {

@@ -84,3 +84,41 @@ func TestDeliverAfterSubscriptionsEnded(t *testing.T) {
 		t.Fatalf("%d frames queued before Close", n)
 	}
 }
+
+// TestReceiveTakesFrameQueuedBeforeEnd: the reader may queue a last frame
+// after a receive found the queue empty, and then end the subscription,
+// before the receive looks at the end. The receive returns that frame,
+// not the end error; the next receive returns the end error. The hook
+// runs the reader's two steps at exactly that point.
+func TestReceiveTakesFrameQueuedBeforeEnd(t *testing.T) {
+	for _, xl := range []bool{false, true} {
+		b, err := NewBus(idleTransport{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := []SubscribeOption{}
+		if xl {
+			opts = append(opts, WithXL())
+		}
+		s, _ := b.Subscribe(opts...)
+		hooked := false
+		testHookEmptyTake = func() {
+			if hooked {
+				return
+			}
+			hooked = true
+			f := Frame{ID: 0x42, Len: 1}
+			s.deliver(&f, 0)
+			b.closeSubs()
+		}
+		f, err := s.Receive(context.Background())
+		testHookEmptyTake = nil
+		if err != nil || f.ID != 0x42 {
+			t.Errorf("XL %v: Receive returned frame %#x, %v; want the frame queued before the end", xl, uint32(f.ID), err)
+		}
+		if _, err := s.Receive(context.Background()); err == nil {
+			t.Errorf("XL %v: the second Receive returned no error after the end", xl)
+		}
+		_ = b.Close()
+	}
+}

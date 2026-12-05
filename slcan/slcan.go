@@ -204,19 +204,50 @@ func timeout(err error) bool {
 	return errors.Is(err, serial.ErrTimeout) || errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &t) && t.Timeout()
 }
 
+// errReaderExited is why the reader stopped when the device's Read, or a
+// method of its error, called runtime.Goexit.
+var errReaderExited = errors.New("the device ended the reader goroutine (runtime.Goexit)")
+
+// readerPanic is why the reader stopped when the device's Read, or a
+// method of its error, panicked. Its message formats the panic value only
+// when asked, on the asking goroutine.
+type readerPanic struct{ value any }
+
+func (e *readerPanic) Error() string {
+	return fmt.Sprintf("the device panicked in Read: %v", e.value)
+}
+
+// read is the reader goroutine. It calls no application code but the
+// device: its Read and the methods of the error Read returned, between
+// rcall's Enter and Leave. A panic there is recovered and a
+// runtime.Goexit ends the reader: either way the reader stops, and
+// Receive reports [canbus.ErrInterfaceDown] with the cause.
 func (c *Conn) read() {
-	defer close(c.ended)
+	inDevice := false // in the device's code
+	defer func() {
+		if inDevice {
+			if p := recover(); p != nil {
+				c.readErr = &readerPanic{value: p}
+			} else {
+				c.readErr = errReaderExited
+			}
+			c.rcall.Leave()
+		}
+		close(c.ended)
+	}()
 	buf := make([]byte, 4096)
 	var line []byte
 	for {
 		if !c.rcall.Enter() {
 			return // Close gave up on the reader
 		}
+		inDevice = true
 		n, err := c.rw.Read(buf)
 		// The error's methods are the device's code: classify it before
 		// leaving the device, so that Close counts a call that does not
 		// return.
 		timedOut := err != nil && timeout(err)
+		inDevice = false
 		if !c.rcall.Leave() {
 			return
 		}
@@ -423,21 +454,30 @@ const closeWriteTimeout = 100 * time.Millisecond
 // run on a goroutine of their own, given closeWriteTimeout, or, once the
 // device took a write deadline that ends the write, until Close's
 // deadline. A call still running then is abandoned and counted until it
-// returns; closing rw ends a write.
-func (c *Conn) sendClose(deadline time.Time) {
+// returns; closing rw ends a write. A panic there is recovered and
+// counted as a failed send (TxErrors); sendClose returns it when it was
+// still waiting.
+func (c *Conn) sendClose(deadline time.Time) error {
 	select {
 	case c.wsem <- struct{}{}:
 	default:
-		return // a Send is writing: the stream is closed under it
+		return nil // a Send is writing: the stream is closed under it
 	}
 	written := make(chan struct{})
 	timed := make(chan struct{}) // closed once the write has a deadline
+	var perr error               // the panic, set before written closes
 	call := observe.NewCall(&c.abandoned)
 	call.Enter()
 	go func() {
 		defer func() { <-c.wsem }()
 		defer close(written)
-		defer call.Leave()
+		defer func() {
+			if p := recover(); p != nil {
+				c.txErrors.Add(1)
+				perr = &observe.PanicError{Op: "slcan: the device's closing write", Value: p}
+			}
+			call.Leave()
+		}()
 		if wd, ok := c.rw.(writeDeadliner); ok && wd.SetWriteDeadline(time.Now().Add(closeWriteTimeout)) == nil {
 			close(timed)
 		}
@@ -452,19 +492,24 @@ func (c *Conn) sendClose(deadline time.Time) {
 	for {
 		select {
 		case <-written:
-			return
+			return perr
 		case <-timed:
 			timed = nil
 			t.Reset(time.Until(deadline)) // the deadline ends the write: wait for it, but not without bound
 		case <-t.C:
-			call.Abandon() // rw.Close below ends it, or it is counted until it returns
-			return
+			if !call.Abandon() { // it returned meanwhile
+				<-written
+				return perr
+			}
+			return nil // rw.Close below ends it, or it is counted until it returns
 		}
 	}
 }
 
 // Receive waits for the next frame. Once the device is gone it returns
-// an error wrapping [canbus.ErrInterfaceDown].
+// an error wrapping [canbus.ErrInterfaceDown] with the cause: the device's
+// read error, or a panic or runtime.Goexit in the device's Read (or in a
+// method of its read error), which the reader recovers or survives.
 func (c *Conn) Receive(ctx context.Context, f *canbus.Frame) error {
 	select {
 	case g := <-c.ch:
@@ -499,29 +544,36 @@ func (c *Conn) Receive(ctx context.Context, f *canbus.Frame) error {
 // the write's deadline ends it, within [CloseTimeout]; a device whose
 // SetWriteDeadline or Write does not return by then is abandoned and
 // counted. The device is closed regardless, which ends a write still
-// blocked. Once the device is gone, errors of closing it
-// are not reported. Close waits for the reader's Read of the device and
-// for the device's Close at most [CloseTimeout] after it started: one
-// still running then is abandoned and counted ([canbus.Stats].Abandoned
-// until it returns, and AbandonedTotal), and Close then returns an error wrapping
-// [canbus.ErrTimeout] if the device's Close did not return. Blocked Send
-// and Receive calls return [canbus.ErrClosed]. Close is safe to call more
-// than once and from multiple goroutines; a call made while another one
-// runs waits for it (within the same bound).
+// blocked. Once the device is gone, errors of closing it are not
+// reported. Close waits for the reader's Read of the device and for the
+// device's Close at most [CloseTimeout] after it started, and each of
+// them at least for a grace of 50 ms (so Close returns at most 100 ms
+// after CloseTimeout): one still running then is abandoned and counted
+// ([canbus.Stats].Abandoned until it returns, and AbandonedTotal), and
+// Close then returns an error wrapping [canbus.ErrTimeout] if the
+// device's Close did not return (saying it was not waited for when the
+// closing "C" had spent CloseTimeout). A panic in the device's Close or
+// in the closing "C" is recovered, and Close returns an error naming it;
+// one in the closing "C" also counts as a failed send (TxErrors). Blocked
+// Send and Receive calls return [canbus.ErrClosed]. Close is safe to call
+// more than once and from multiple goroutines; a call made while another
+// one runs waits for it (within the same bound).
 func (c *Conn) Close() error {
 	err := canbus.ErrClosed
 	c.closeOnce.Do(func() {
 		deadline := time.Now().Add(CloseTimeout)
 		close(c.done)
+		var werr error // a panic of the closing write
 		if !c.cfg.NoCommands {
-			c.sendClose(deadline)
+			werr = c.sendClose(deadline)
 		}
 		// Once the device is gone, closing it may fail (a hung-up tty
-		// cannot restore its settings): that is not reported.
+		// cannot restore its settings): that is not reported, unless it
+		// panicked.
 		if c.polled {
 			ended := c.waitReader(deadline) // the reader sees done within one read timeout
 			err = c.closeRW(deadline)
-			if ended && c.readErr != nil {
+			if ended && c.readErr != nil && !isPanic(err) {
 				err = nil
 			}
 		} else {
@@ -533,8 +585,15 @@ func (c *Conn) Close() error {
 			}
 			err = c.closeRW(deadline) // unblocks the reader
 			c.waitReader(deadline)
-			if lost {
+			if lost && !isPanic(err) {
 				err = nil
+			}
+		}
+		if werr != nil {
+			if err == nil || errors.Is(err, canbus.ErrClosed) {
+				err = werr
+			} else {
+				err = errors.Join(werr, err)
 			}
 		}
 	})
@@ -544,10 +603,19 @@ func (c *Conn) Close() error {
 	return err
 }
 
-// waitReader waits for the reader until deadline; past it, the reader is
+// isPanic reports whether err is the error of a device's Close that
+// panicked.
+func isPanic(err error) bool {
+	_, ok := err.(*observe.PanicError)
+	return ok
+}
+
+// waitReader waits for the reader, a later step of Close: until
+// deadline, or for observe.Grace when less is left. Past it, the reader is
 // abandoned. It reports whether the reader ended.
 func (c *Conn) waitReader(deadline time.Time) bool {
-	t := time.NewTimer(time.Until(deadline))
+	step, _ := observe.StepDeadline(deadline)
+	t := time.NewTimer(time.Until(step))
 	defer t.Stop()
 	select {
 	case <-c.ended:
@@ -558,12 +626,21 @@ func (c *Conn) waitReader(deadline time.Time) bool {
 	}
 }
 
-// closeRW closes the device on a goroutine of its own and waits for it
-// until deadline.
+// closeRW closes the device on a goroutine of its own, a later step of
+// Close, and waits for it until deadline, or for observe.Grace when less
+// is left. A panic there is recovered and returned.
 func (c *Conn) closeRW(deadline time.Time) error {
-	err, ok := observe.Run(&c.abandoned, deadline, canbus.ErrClosed, c.rw.Close)
-	if !ok {
+	step, spent := observe.StepDeadline(deadline)
+	err, ok := observe.Run(&c.abandoned, step, canbus.ErrClosed, c.rw.Close)
+	switch {
+	case !ok && spent:
+		return fmt.Errorf("%w: slcan: the device's Close was not waited for beyond a grace of %v: the close timeout (%v) was spent before it",
+			canbus.ErrTimeout, observe.Grace, CloseTimeout)
+	case !ok:
 		return fmt.Errorf("%w: slcan: the device's Close did not return within %v", canbus.ErrTimeout, CloseTimeout)
+	}
+	if pe, panicked := err.(*observe.PanicError); panicked {
+		pe.Op = "slcan: the device's Close"
 	}
 	return err
 }

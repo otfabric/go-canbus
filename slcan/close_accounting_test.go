@@ -129,7 +129,9 @@ func TestC11CloseBoundedWithBlockedWriteDeadline(t *testing.T) {
 
 // TestCloseWaitsForWriteDeadline: on a device with write deadlines, Close
 // waits for a closing "C" whose write ignores its deadline at most until
-// CloseTimeout, then counts it as abandoned until it returns.
+// CloseTimeout, then counts it as abandoned until it returns. The later
+// steps (the device's Close, the reader) each get a grace and return at
+// once, so they are not counted: AbandonedTotal is exactly 1.
 func TestCloseWaitsForWriteDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
@@ -141,16 +143,16 @@ func TestCloseWaitsForWriteDeadline(t *testing.T) {
 		}
 		dev.writeGate = g
 		dev.writing.Store(true)
-		took, ok, _ := closeWithin(c, time.Minute)
-		if !ok || took != CloseTimeout {
-			t.Fatalf("Close returned %v after %v, want after %v", ok, took, CloseTimeout)
+		took, ok, err := closeWithin(c, time.Minute)
+		if !ok || took != CloseTimeout || err != nil {
+			t.Fatalf("Close returned %v after %v (%v), want nil after %v", ok, took, err, CloseTimeout)
 		}
-		if st := c.Stats(); st.Abandoned == 0 || st.AbandonedTotal < st.Abandoned {
-			t.Errorf("after Close: Abandoned %d, AbandonedTotal %d", st.Abandoned, st.AbandonedTotal)
+		if st := c.Stats(); st.Abandoned != 1 || st.AbandonedTotal != 1 {
+			t.Errorf("after Close: Abandoned %d, AbandonedTotal %d; want 1 and 1 (the closing write only)", st.Abandoned, st.AbandonedTotal)
 		}
 		g.open()
 		synctest.Wait()
-		if st := c.Stats(); st.Abandoned != 0 || st.AbandonedTotal == 0 {
+		if st := c.Stats(); st.Abandoned != 0 || st.AbandonedTotal != 1 {
 			t.Errorf("after the write returned: Abandoned %d, AbandonedTotal %d", st.Abandoned, st.AbandonedTotal)
 		}
 	})

@@ -139,12 +139,18 @@ and `Drops`, and the methods of the error `Receive` returns, which the
 reader inspects with `errors.Is`. It records the reader as inside that
 code from before the call until the error is classified: after a
 `runtime.Goexit` there a new reader goroutine goes on (a failed receive);
-after a panic the reader recovers it, counts a failed receive and ends
-the bus with an error naming the panic. `Close` is bounded
-(`WithCloseTimeout`, at most `MaxCloseTimeout`): a transport call,
-callback or log handler that has not returned by then is abandoned and
-counted, in `Stats().Abandoned` until it returns and in
-`Stats().AbandonedTotal` for good. `isotp.Conn` has its own observation
+after a panic the reader recovers it, counts a failed receive, moves
+the state to `StateDown` and ends the bus with an error naming the
+panic. `Close` runs the transport's `Close` on a goroutine of its own
+(`observe.Run`), which recovers a panic there and returns it as `Close`'s
+error. Every library goroutine that runs application code follows one
+rule: recover, count, report, release (also slcan's reader and closing
+write, and the isotp receiving goroutine's flow controls). `Close` is
+bounded (`WithCloseTimeout`, at most `MaxCloseTimeout`), and each step
+after the transport's `Close` gets at least a grace of 50 ms
+(`observe.Grace`): a transport call, callback or log handler that has
+not returned by then is abandoned and counted, in `Stats().Abandoned`
+until it returns and in `Stats().AbandonedTotal` for good. `isotp.Conn` has its own observation
 goroutine and bounded `Close`
 ([OBSERVABILITY.md](OBSERVABILITY.md#the-callback-contract)).
 

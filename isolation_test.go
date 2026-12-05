@@ -511,8 +511,12 @@ func TestC11CloseBoundedWithStuckTransport(t *testing.T) {
 			<-st.in
 			start := time.Now()
 			err = b.Close()
-			if d := time.Since(start); d != 300*time.Millisecond {
-				t.Errorf("Close took %v", d)
+			took := 300 * time.Millisecond
+			if holdClose {
+				took += 50 * time.Millisecond // the reader's grace after a Close that spent the timeout
+			}
+			if d := time.Since(start); d != took {
+				t.Errorf("Close took %v, want %v", d, took)
 			}
 			want := uint64(1)
 			if holdClose {

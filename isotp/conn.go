@@ -65,6 +65,7 @@ type Conn struct {
 	obs       *observe.Lane[report] // nil when neither observe nor logs
 	abandoned observe.Abandonment
 	rcall     *observe.Call // the receiving goroutine's sends through the bus
+	inBus     bool          // the receiving goroutine is in the bus's Send (its own)
 
 	// Reception state, owned by the receiving goroutine and kept across
 	// the goroutines that run it (see run).
@@ -162,7 +163,9 @@ func Dial(bus *canbus.Bus, cfg Config) (*Conn, error) {
 // Close stops the connection. It waits for the goroutine that receives
 // its frames, then delivers the observations still queued (calls into
 // [Metrics], log records), each at most until [CloseTimeout] after it
-// started: a send of that goroutine through the bus (its transport) or a
+// started, the observations at least for a grace of 50 ms (so Close
+// returns at most 50 ms after CloseTimeout): a send of that goroutine
+// through the bus (its transport) or a
 // Metrics callback or log handler that has not returned by then is
 // abandoned (counted in [Conn.Stats] until it returns), and the
 // observations still queued are dropped and counted. Blocked Send and
@@ -188,7 +191,8 @@ func (c *Conn) Close() error {
 	}
 	t.Stop()
 	if c.obs != nil {
-		c.obs.Close(deadline)
+		step, _ := observe.StepDeadline(deadline)
+		c.obs.Close(step)
 	}
 	return nil
 }
@@ -434,22 +438,42 @@ func (c *Conn) waitFC(ctx context.Context) (flowControl, error) {
 }
 
 // run is the receiving goroutine. It calls no application code but the
-// bus's transport, through the flow controls it sends, which may end it
-// with runtime.Goexit: the connection then goes on on a new goroutine,
-// after that call (the reception state is in c, and each step is marked
-// taken before it), unless Close abandoned it meanwhile.
+// bus's transport, through the flow controls it sends, which may panic or
+// end it with runtime.Goexit. A panic there is recovered and logged as a
+// flow control not sent. Either way the connection goes on on a new
+// goroutine, after that call (the reception state is in c, and each step
+// is marked taken before it), unless Close abandoned it meanwhile.
 func (c *Conn) run() {
 	returned := false
 	defer func() {
-		if !returned && c.rcall.Leave() {
-			go c.run()
-			return
+		if !returned {
+			var p any
+			if c.inBus {
+				c.inBus = false
+				p = recover() // nil after a runtime.Goexit
+			}
+			if c.rcall.Leave() {
+				if p != nil {
+					c.logEntry(report{kind: reportFCNotSent, err: &sendPanic{value: p}})
+				}
+				go c.run()
+				return
+			}
 		}
 		c.timer.Stop()
 		close(c.rdone)
 	}()
 	c.receive()
 	returned = true
+}
+
+// sendPanic is the error of a flow control whose send panicked in the
+// bus's transport. Its message formats the panic value only when asked,
+// on the asking goroutine.
+type sendPanic struct{ value any }
+
+func (e *sendPanic) Error() string {
+	return fmt.Sprintf("isotp: the bus transport's Send panicked: %v", e.value)
 }
 
 // receive receives until Close or the end of the bus, starting where a
@@ -623,7 +647,9 @@ func (c *Conn) sendFC(status byte) {
 	if !c.rcall.Enter() {
 		return // Close gave up on this goroutine
 	}
+	c.inBus = true
 	err := c.send(ctx, []byte{0x30 | status, c.cfg.BlockSize, st})
+	c.inBus = false
 	if !c.rcall.Leave() {
 		return
 	}

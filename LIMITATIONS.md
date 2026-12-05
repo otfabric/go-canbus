@@ -121,11 +121,6 @@ Grouped into gaps and follow-ups, with what is not verified:
 - ISO-TP: a reception ends with `ErrSequence` on any announced loss,
   also one of the transport's drops that concerned other identifiers (the
   count does not say which).
-- slcan: the device's `Read` (and the methods of its read error) run on
-  the `slcan.Conn`'s reader without a recover: a panic there ends the
-  process, and a `runtime.Goexit` ends the reader, after which `Receive`
-  reports `ErrInterfaceDown` without a cause. The bus reader, by
-  contrast, recovers a panic of its transport.
 - pcapng: at most 65536 interface descriptions per section. A timestamp
   resolution (`if_tsresol`) finer than 64 bits hold (beyond 10^-19 s or
   2^-63 s) is a `*ParseError` for the packets of that interface.

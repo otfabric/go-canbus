@@ -9,6 +9,7 @@
 package observe
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,21 +104,57 @@ func (c *Call) Abandon() bool {
 // Stopped reports whether Abandon was called.
 func (c *Call) Stopped() bool { return c.state.Load() >= abandoned }
 
+// Grace is the least time a bounded Close gives each of its steps after
+// the first, also when an earlier step spent the whole close timeout: a
+// call that returns at once is then not counted as abandoned.
+const Grace = 50 * time.Millisecond
+
+// StepDeadline returns the deadline of a later step of a Close bounded by
+// deadline: deadline, or [Grace] from now when less is left. spent reports
+// that deadline had passed when the step started, so the step was waited
+// for only during the grace.
+func StepDeadline(deadline time.Time) (step time.Time, spent bool) {
+	now := time.Now()
+	if g := now.Add(Grace); g.After(deadline) {
+		return g, !now.Before(deadline)
+	}
+	return deadline, false
+}
+
 // testHookBeforeAbandon, when set, runs in [Run] after the deadline passed
 // and before the call is abandoned.
 var testHookBeforeAbandon func()
 
+// PanicError is the result [Run] gives for an f that panicked. Its
+// message formats the panic value only when asked, on the asking
+// goroutine.
+type PanicError struct {
+	Op    string // what panicked, set by the caller of Run; "" for f
+	Value any    // the value f panicked with
+}
+
+func (e *PanicError) Error() string {
+	if e.Op == "" {
+		return fmt.Sprintf("panic: %v", e.Value)
+	}
+	return fmt.Sprintf("%s panicked: %v", e.Op, e.Value)
+}
+
 // Run calls f on a goroutine of its own and waits for it until deadline.
 // It returns f's result and true, or, when f has not returned by then,
 // false: f is abandoned and counted in a. A runtime.Goexit in f gives the
-// result exited.
-func Run[T any](a *Abandonment, deadline time.Time, exited T, f func() T) (T, bool) {
+// result exited; a panic in f is recovered and gives a [*PanicError], also
+// after f was abandoned (the result is then discarded).
+func Run(a *Abandonment, deadline time.Time, exited error, f func() error) (error, bool) {
 	call := NewCall(a)
 	call.Enter()
-	res := make(chan T, 1)
+	res := make(chan error, 1)
 	go func() {
 		v := exited
 		defer func() {
+			if p := recover(); p != nil {
+				v = &PanicError{Value: p}
+			}
 			call.Leave()
 			res <- v
 		}()
@@ -134,8 +171,7 @@ func Run[T any](a *Abandonment, deadline time.Time, exited T, f func() T) (T, bo
 		testHookBeforeAbandon()
 	}
 	if call.Abandon() {
-		var zero T
-		return zero, false
+		return nil, false
 	}
 	return <-res, true // f returned meanwhile
 }

@@ -211,6 +211,7 @@ type Conn struct {
 	// nil when neither observe nor logs
 
 	// the receiving goroutine's sends through the bus
+	// the receiving goroutine is in the bus's Send (its own)
 
 	// Reception state, owned by the receiving goroutine and kept across
 	// the goroutines that run it (see run).
@@ -241,7 +242,7 @@ Dial starts an ISO-TP connection on bus: it subscribes to RxID and starts the go
 func (c *Conn) Close() error
 ```
 
-Close stops the connection. It waits for the goroutine that receives its frames, then delivers the observations still queued (calls into [Metrics](#type-metrics), log records), each at most until CloseTimeout after it started: a send of that goroutine through the bus (its transport) or a Metrics callback or log handler that has not returned by then is abandoned (counted in [Conn.Stats](#func-conn-stats) until it returns), and the observations still queued are dropped and counted. Blocked Send and Receive calls return [canbus.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canbus#ErrClosed). Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. A callback may call Close: that Close waits for the callback itself, so it returns at the close timeout with the callback counted as abandoned.
+Close stops the connection. It waits for the goroutine that receives its frames, then delivers the observations still queued (calls into [Metrics](#type-metrics), log records), each at most until CloseTimeout after it started, the observations at least for a grace of 50 ms (so Close returns at most 50 ms after CloseTimeout): a send of that goroutine through the bus (its transport) or a Metrics callback or log handler that has not returned by then is abandoned (counted in [Conn.Stats](#func-conn-stats) until it returns), and the observations still queued are dropped and counted. Blocked Send and Receive calls return [canbus.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canbus#ErrClosed). Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. A callback may call Close: that Close waits for the callback itself, so it returns at the close timeout with the callback counted as abandoned.
 
 #### func (Conn) Receive
 

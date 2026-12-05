@@ -154,8 +154,9 @@ func WithObservationQueueSize(n int) Option {
 
 // WithCloseTimeout bounds [Bus.Close] (default [DefaultCloseTimeout]): how
 // long it waits for the transport's Close, for the reader and for the
-// observations still queued. d must be positive and at most
-// [MaxCloseTimeout].
+// observations still queued; the reader and the observations each get at
+// least a grace of 50 ms after the transport's Close. d must be positive
+// and at most [MaxCloseTimeout].
 func WithCloseTimeout(d time.Duration) Option {
 	return func(b *Bus) error {
 		if d <= 0 || d > MaxCloseTimeout {
@@ -346,15 +347,18 @@ func (b *Bus) Done() <-chan struct{} { return b.done }
 
 // Close stops the reader, closes every subscription and the transport,
 // and delivers the observations still queued. It waits for each at most
-// until the close timeout ([WithCloseTimeout]) after it started: a
-// transport's Close or Receive (a method of the error Receive returned
-// included), or a [Metrics] callback or log handler, that has not returned
-// by then is abandoned (counted in [Stats].Abandoned until it returns and
-// in [Stats].AbandonedTotal; nothing the bus does depends on its result),
-// and the observations still queued are dropped and counted.
+// until the close timeout ([WithCloseTimeout]) after it started, and gives
+// the reader and the observations each at least a grace of 50 ms after
+// the transport's Close, so Close returns at most 100 ms after the close
+// timeout. A transport's Close or Receive (a method of the error Receive
+// returned included), or a [Metrics] callback or log handler, that has not
+// returned by then is abandoned (counted in [Stats].Abandoned until it
+// returns and in [Stats].AbandonedTotal; nothing the bus does depends on
+// its result), and the observations still queued are dropped and counted.
 //
-// Close returns the error of the transport's Close, or an error wrapping
-// [ErrTimeout] when that Close did not return in time. Close is safe to
+// Close returns the error of the transport's Close, an error naming the
+// panic when that Close panicked (recovered, and logged), or an error
+// wrapping [ErrTimeout] when it did not return in time. Close is safe to
 // call more than once and from multiple goroutines: a later call waits
 // for the first to finish (within the same bound) and returns nil. Blocked
 // Send calls and the blocked Receive calls of the subscriptions return
@@ -376,7 +380,8 @@ func (b *Bus) Close() error {
 	b.cancel()
 	err := b.closeTransport(deadline)
 	b.startOnce.Do(func() { close(b.done) }) // a deferred reader that never started
-	t := time.NewTimer(time.Until(deadline))
+	step, _ := observe.StepDeadline(deadline)
+	t := time.NewTimer(time.Until(step))
 	select {
 	case <-b.done:
 	case <-t.C:
@@ -386,17 +391,24 @@ func (b *Bus) Close() error {
 	b.closeSubs()
 	b.setState(StateClosed)
 	if b.obs != nil {
-		b.obs.Close(deadline)
+		step, _ = observe.StepDeadline(deadline)
+		b.obs.Close(step)
 	}
 	return err
 }
 
 // closeTransport closes the transport on a goroutine of its own and waits
-// for it until deadline.
+// for it until deadline. A panic there is recovered, logged and returned.
 func (b *Bus) closeTransport(deadline time.Time) error {
 	err, ok := observe.Run(&b.abandoned, deadline, errTransportExited, b.t.Close)
 	if !ok {
 		return fmt.Errorf("%w: the transport's Close did not return within %v", ErrTimeout, b.closeTimeout)
+	}
+	if pe, isPanic := err.(*observe.PanicError); isPanic {
+		pe.Op = "canbus: the transport's Close"
+		if b.logs {
+			b.push(observation{kind: reportCloseLog, err: pe}, nil)
+		}
 	}
 	return err
 }
@@ -465,6 +477,7 @@ func (e *transportPanic) Error() string {
 func (b *Bus) transportPanicked(p any) {
 	err := &transportPanic{value: p}
 	b.rxFailures.Add(1)
+	b.setState(StateDown)
 	if b.observe {
 		b.push(observation{kind: reportError, op: "receive", err: err}, nil)
 	}
@@ -508,6 +521,7 @@ const (
 	reportDropLog                           // the log entry of a transport's drops
 	reportError                             // Metrics.OnError
 	reportErrorLog                          // the log entry of a failed receive
+	reportCloseLog                          // the log entry of a transport's Close that panicked
 	reportState                             // Metrics.OnStateChange
 	reportStateLog                          // the log entry of a state change
 	reportFrame                             // Metrics.OnFrameReceived
@@ -546,6 +560,8 @@ func (b *Bus) deliverObservation(o *observation, payload []byte) {
 		b.metrics.OnError(b.iface, o.op, o.err)
 	case reportErrorLog:
 		b.log.Warn("canbus: receive failed", "interface", b.iface, "error", o.err)
+	case reportCloseLog:
+		b.log.Error("canbus: close failed", "interface", b.iface, "error", o.err)
 	case reportState:
 		b.metrics.OnStateChange(b.iface, o.from, o.to)
 	case reportStateLog:
@@ -1055,6 +1071,10 @@ func take[T any](s *Subscription, ch chan T, addLost func(T, uint64) T) (T, bool
 	}
 }
 
+// testHookEmptyTake, when set, runs in receive after a take found the
+// queue empty and before receive looks at the end of the subscription.
+var testHookEmptyTake func()
+
 // receive takes the next value of a queue, like [Subscription.Receive].
 func receive[T any](ctx context.Context, s *Subscription, ch chan T, addLost func(T, uint64) T) (T, error) {
 	var zero T
@@ -1062,8 +1082,16 @@ func receive[T any](ctx context.Context, s *Subscription, ch chan T, addLost fun
 		if v, ok := take(s, ch, addLost); ok {
 			return v, nil
 		}
+		if testHookEmptyTake != nil {
+			testHookEmptyTake()
+		}
 		select {
-		case <-s.done: // ended, and nothing is left in the queue
+		case <-s.done:
+			// Ended. The reader may have queued a last frame after the
+			// take above and before it ended the subscription.
+			if v, ok := take(s, ch, addLost); ok {
+				return v, nil
+			}
 			return zero, s.Err()
 		default:
 		}
@@ -1085,34 +1113,67 @@ func addLostFrame(f Frame, n uint64) Frame { f.LostBefore += n; return f }
 
 func addLostAny(a anyFrame, n uint64) anyFrame { a.setLost(a.lostBefore() + n); return a }
 
+// keepLost keeps n frames lost before a value a receive method skipped,
+// for the next value taken, when the receive ended without a value.
+func (s *Subscription) keepLost(n uint64) {
+	if n == 0 {
+		return
+	}
+	s.qmu.Lock()
+	if s.raw.Load() {
+		s.carry.Add(n)
+	} else {
+		s.pending += n
+	}
+	s.qmu.Unlock()
+}
+
 // Receive returns the next frame. It returns the context's error when ctx
 // ends first, and, once the queue is empty, [ErrClosed] after Close or
 // the error that stopped the bus. On a subscription opened [WithXL] it
-// skips CAN XL frames: use [Subscription.ReceiveAny].
+// skips CAN XL frames (use [Subscription.ReceiveAny]); the frame it
+// returns then counts in LostBefore the frames of both kinds lost before
+// it, those announced on the frames it skipped included.
 func (s *Subscription) Receive(ctx context.Context) (Frame, error) {
 	if !s.xl {
 		return receive(ctx, s, s.ch, addLostFrame)
 	}
+	var skipped uint64 // lost before the CAN XL frames skipped
 	for {
 		a, err := receive(ctx, s, s.ach, addLostAny)
-		if err != nil || !a.xl {
+		if err != nil {
+			s.keepLost(skipped)
 			return a.f, err
 		}
+		if !a.xl {
+			a.f.LostBefore += skipped
+			return a.f, nil
+		}
+		skipped += a.x.LostBefore
 	}
 }
 
 // ReceiveXL returns the next CAN XL frame of a subscription opened
-// [WithXL], like [Subscription.Receive], skipping CAN and CAN FD frames.
-// Without WithXL it returns [ErrUnsupported].
+// [WithXL], like [Subscription.Receive], skipping CAN and CAN FD frames;
+// the frame it returns counts in LostBefore the frames of both kinds lost
+// before it, those announced on the frames it skipped included. Without
+// WithXL it returns [ErrUnsupported].
 func (s *Subscription) ReceiveXL(ctx context.Context) (XLFrame, error) {
 	if !s.xl {
 		return XLFrame{}, fmt.Errorf("%w: subscription opened without WithXL", ErrUnsupported)
 	}
+	var skipped uint64 // lost before the CAN and CAN FD frames skipped
 	for {
 		a, err := receive(ctx, s, s.ach, addLostAny)
-		if err != nil || a.xl {
+		if err != nil {
+			s.keepLost(skipped)
 			return a.x, err
 		}
+		if a.xl {
+			a.x.LostBefore += skipped
+			return a.x, nil
+		}
+		skipped += a.f.LostBefore
 	}
 }
 
