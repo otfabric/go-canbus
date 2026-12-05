@@ -42,7 +42,9 @@ var (
 	// Config.MaxWait.
 	ErrWaitLimit = errors.New("isotp: too many flow control WAIT frames")
 	// ErrSequence reports a consecutive frame with a wrong sequence
-	// number; the message being received is dropped.
+	// number, or frames of the connection lost during a reception (the
+	// bus announced them: [canbus.Frame.LostBefore]); the message being
+	// received is dropped.
 	ErrSequence = errors.New("isotp: wrong sequence number")
 	// ErrTooLarge reports a message larger than Config.MaxMessageSize or
 	// than the protocol allows.
@@ -337,8 +339,12 @@ type Stats struct {
 	ObservationsDropped uint64
 	// Abandoned is the number of calls into application code (Metrics, a
 	// log handler, the bus transport's Send) that Close stopped waiting
-	// for and that have not returned yet.
+	// for and that have not returned yet: a gauge.
 	Abandoned uint64
+	// AbandonedTotal is the number of such calls Close has stopped
+	// waiting for, returned or not: a cumulative count that never
+	// decreases. Abandoned is at most AbandonedTotal.
+	AbandonedTotal uint64
 }
 ```
 

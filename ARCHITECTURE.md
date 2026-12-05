@@ -98,8 +98,12 @@ set and bounded queue (overflow policy: drop oldest, so the queue keeps
 the newest frames (default), or drop newest; `Block` is deprecated and
 drops the newest). The reader never
 waits for a subscriber: a frame that does not fit is lost for that
-subscription, counted, and announced on the next frame it delivers
-(`Frame.LostBefore`). `Bus.Send` is safe for concurrent use. Subscriptions may be added
+subscription, counted, and announced on the frame that follows it
+(`Frame.LostBefore`). Under drop oldest the reader discards the head of
+the queue, which the queued frames cannot record: it keeps the count, and
+the receive methods add it to the frame they take next, under a mutex
+that orders the discard with the take; a frame read from `Frames()`
+carries it on the next frame queued instead. `Bus.Send` is safe for concurrent use. Subscriptions may be added
 and closed at any time; closing the Bus closes all subscriptions and the
 Transport. Ownership: the Bus owns its Transport after `NewBus`.
 
@@ -129,13 +133,19 @@ and counts what does not fit. A callback that waits holds up only the
 callbacks after it. A callback may call the bus; one that does not
 return normally is logged and the observation goroutine goes on, on a
 new goroutine after a `runtime.Goexit`; the logger's handler is guarded
-against panics (`internal/logguard`). The reader's only application code
-is an application `Transport`: it records each call before it makes it,
-so after a `runtime.Goexit` there a new reader goroutine goes on. `Close`
-is bounded (`WithCloseTimeout`): a transport call, callback or log
-handler that has not returned by then is abandoned and counted
-(`Stats().Abandoned`). `isotp.Conn` has its own observation goroutine
-and bounded `Close`
+against panics (`internal/logguard`). The reader runs application code
+of one kind: an application `Transport`'s — its `Receive`, `ReceiveAny`
+and `Drops`, and the methods of the error `Receive` returns, which the
+reader inspects with `errors.Is`. It records the reader as inside that
+code from before the call until the error is classified: after a
+`runtime.Goexit` there a new reader goroutine goes on (a failed receive);
+after a panic the reader recovers it, counts a failed receive and ends
+the bus with an error naming the panic. `Close` is bounded
+(`WithCloseTimeout`, at most `MaxCloseTimeout`): a transport call,
+callback or log handler that has not returned by then is abandoned and
+counted, in `Stats().Abandoned` until it returns and in
+`Stats().AbandonedTotal` for good. `isotp.Conn` has its own observation
+goroutine and bounded `Close`
 ([OBSERVABILITY.md](OBSERVABILITY.md#the-callback-contract)).
 
 ## Package `socketcan` (Linux)

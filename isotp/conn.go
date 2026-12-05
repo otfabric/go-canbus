@@ -63,7 +63,7 @@ type Conn struct {
 	closed  chan struct{} // closed when Close has returned
 
 	obs       *observe.Lane[report] // nil when neither observe nor logs
-	abandoned atomic.Int64
+	abandoned observe.Abandonment
 	rcall     *observe.Call // the receiving goroutine's sends through the bus
 
 	// Reception state, owned by the receiving goroutine and kept across
@@ -133,7 +133,10 @@ func Dial(bus *canbus.Bus, cfg Config) (*Conn, error) {
 	}
 	f.Remote = canbus.RemoteDataOnly
 	sub, err := bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{f}}),
-		canbus.WithoutEcho(), canbus.WithQueueSize(4096))
+		canbus.WithoutEcho(), canbus.WithQueueSize(4096),
+		// A full queue keeps the frames of the reception in progress, and
+		// the frame queued next announces the loss (see handle).
+		canbus.WithOverflow(canbus.DropNewest))
 	if err != nil {
 		return nil, err
 	}
@@ -197,9 +200,8 @@ func (c *Conn) Stats() Stats {
 	if c.obs != nil {
 		st.ObservationsDropped = c.obs.Dropped()
 	}
-	if n := c.abandoned.Load(); n > 0 {
-		st.Abandoned = uint64(n)
-	}
+	st.Abandoned = c.abandoned.Now() // before the total: never above it
+	st.AbandonedTotal = c.abandoned.Total()
 	return st
 }
 
@@ -603,7 +605,17 @@ func (c *Conn) sendFC(status byte) {
 		return
 	}
 	if c.cfg.FlowControlDelay > 0 {
-		time.Sleep(c.cfg.FlowControlDelay)
+		t := time.NewTimer(c.cfg.FlowControlDelay)
+		select {
+		case <-t.C:
+		case <-c.done: // Close does not wait for the delay
+			t.Stop()
+		}
+	}
+	select {
+	case <-c.done:
+		return // no flow control after Close
+	default:
 	}
 	st, _ := encodeSTmin(c.cfg.STmin)
 	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.TimeoutBs)
@@ -636,6 +648,13 @@ func (c *Conn) startCr() {
 // controls to send in c.pend and the calls into application code in
 // c.reports. It makes no such call itself.
 func (c *Conn) handle(f *canbus.Frame) {
+	if f.LostBefore > 0 && c.rxOn {
+		// Frames of RxID were lost: the reception has a gap, even when
+		// the sequence numbers of the frames after it match again.
+		c.rxOn = false
+		c.stopCr()
+		c.result(nil, fmt.Errorf("%w: %d frames lost during the reception", ErrSequence, f.LostBefore))
+	}
 	data := f.Payload()
 	if c.off == 1 {
 		if len(data) < 1 || data[0] != c.cfg.RxAddress {

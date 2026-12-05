@@ -51,6 +51,12 @@ const DefaultQueueSize = 1024
 
 DefaultQueueSize is the queue capacity of a subscription that does not set one.
 
+```go
+const MaxCloseTimeout = time.Minute
+```
+
+MaxCloseTimeout is the largest close timeout [WithCloseTimeout](#func-withclosetimeout) accepts. Close is bounded so that a shutdown cannot hang on application code; a bound longer than this would be one in name only.
+
 ## Variables
 
 ```go
@@ -219,7 +225,7 @@ NewBus starts a bus on t. The reader goroutine starts at once and keeps draining
 func (b *Bus) Close() error
 ```
 
-Close stops the reader, closes every subscription and the transport, and delivers the observations still queued. It waits for each at most until the close timeout ([WithCloseTimeout](#func-withclosetimeout)) after it started: a transport's Close or Receive, or a [Metrics](#type-metrics) callback or log handler, that has not returned by then is abandoned (counted in [Stats](#type-stats).Abandoned until it returns; nothing the bus does depends on its result), and the observations still queued are dropped and counted.
+Close stops the reader, closes every subscription and the transport, and delivers the observations still queued. It waits for each at most until the close timeout ([WithCloseTimeout](#func-withclosetimeout)) after it started: a transport's Close or Receive (a method of the error Receive returned included), or a [Metrics](#type-metrics) callback or log handler, that has not returned by then is abandoned (counted in [Stats](#type-stats).Abandoned until it returns and in [Stats](#type-stats).AbandonedTotal; nothing the bus does depends on its result), and the observations still queued are dropped and counted.
 
 Close returns the error of the transport's Close, or an error wrapping ErrTimeout when that Close did not return in time. Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. Blocked Send calls and the blocked Receive calls of the subscriptions return ErrClosed. A callback may call Close; that Close waits for the observation goroutine, which runs the callback, so it returns at the close timeout and counts the callback as abandoned until it returns.
 
@@ -661,14 +667,16 @@ type Frame struct {
 	// transmission, delivered back because receive-own-messages is on.
 	Echo bool
 	// LostBefore is set by a [Subscription] on the frames it delivers:
-	// the number of frames lost since the frame it queued before this
-	// one. It counts the frames the subscription's full queue lost (also
-	// in [Subscription.Dropped]; under [DropOldest] they are older frames
-	// discarded to make room for this one) and the frames the transport
-	// reported lost ([DropCounter]) since then, which may include frames
+	// the number of frames lost between the frame it delivered before
+	// this one and this one. It counts the frames the subscription's full
+	// queue lost (also in [Subscription.Dropped]) and the frames the
+	// transport reported lost ([DropCounter]), which may include frames
 	// the subscription's filters would not have selected and may have
-	// arrived just before or after this frame. Zero means no loss was
-	// seen. It is ignored when sending.
+	// arrived just before or after this frame. Under [DropOldest] the
+	// receive methods announce the frames discarded on the frame that
+	// follows them; a frame read from [Subscription.Frames] carries them
+	// on the next frame queued after them. Zero means no loss was seen.
+	// It is ignored when sending.
 	LostBefore uint64
 }
 ```
@@ -986,7 +994,7 @@ Option configures a [Bus](#type-bus).
 func WithCloseTimeout(d time.Duration) Option
 ```
 
-WithCloseTimeout bounds [Bus.Close](#func-bus-close) (default DefaultCloseTimeout): how long it waits for the transport's Close, for the reader and for the observations still queued. d must be positive.
+WithCloseTimeout bounds [Bus.Close](#func-bus-close) (default DefaultCloseTimeout): how long it waits for the transport's Close, for the reader and for the observations still queued. d must be positive and at most MaxCloseTimeout.
 
 #### func WithInterfaceName
 
@@ -1156,9 +1164,15 @@ type Stats struct {
 	// observation queue was full or Close ended it.
 	ObservationsDropped uint64
 	// Abandoned is the number of calls into application code (Metrics, a
-	// log handler, a transport's Receive or Close) that a bounded Close
-	// stopped waiting for and that have not returned yet.
+	// log handler, a transport's Receive or Close, a method of the error
+	// its Receive returned) that a bounded Close stopped waiting for and
+	// that have not returned yet: a gauge.
 	Abandoned uint64
+	// AbandonedTotal is the number of such calls Close has stopped
+	// waiting for since the bus (or transport) was created, returned or
+	// not: a cumulative count that never decreases. Abandoned is at most
+	// AbandonedTotal.
+	AbandonedTotal uint64
 }
 ```
 
@@ -1233,6 +1247,16 @@ type Subscription struct {
 	// The reader's: the frames lost since the last frame queued, and the
 	// transport's drop total when it was queued.
 
+	// Under DropOldest the reader discards the head of the queue, so the
+	// loss precedes the frame the consumer takes next, which is already
+	// queued: the receive methods add it when they take that frame. qmu
+	// orders a discard with a take.
+
+	// under qmu: discarded since the consumer's last take
+	// Frames was called: the reader announces discards itself
+	// pending handed to the reader when Frames is first called
+	// a frame was queued: wakes a waiting receive
+
 }
 ```
 
@@ -1277,6 +1301,8 @@ func (s *Subscription) Frames() <-chan Frame
 ```
 
 Frames returns the queue as a channel, for use in select statements together with [Subscription.Done](#func-subscription-done). The channel is never closed. A subscription opened [WithXL](#func-withxl) has none (nil): use [Subscription.ReceiveAny](#func-subscription-receiveany).
+
+A frame read from the channel is the frame as queued: under DropOldest, once Frames was called, the frames discarded to make room are announced on the next frame queued after them, which can be a later frame than the one that follows them. The receive methods announce them on the frame that follows them.
 
 #### func (Subscription) Receive
 
@@ -1377,14 +1403,16 @@ type XLFrame struct {
 	// transmission.
 	Echo bool
 	// LostBefore is set by a [Subscription] on the frames it delivers:
-	// the number of frames lost since the frame it queued before this
-	// one. It counts the frames the subscription's full queue lost (also
-	// in [Subscription.Dropped]; under [DropOldest] they are older frames
-	// discarded to make room for this one) and the frames the transport
-	// reported lost ([DropCounter]) since then, which may include frames
+	// the number of frames lost between the frame it delivered before
+	// this one and this one. It counts the frames the subscription's full
+	// queue lost (also in [Subscription.Dropped]) and the frames the
+	// transport reported lost ([DropCounter]), which may include frames
 	// the subscription's filters would not have selected and may have
-	// arrived just before or after this frame. Zero means no loss was
-	// seen. It is ignored when sending.
+	// arrived just before or after this frame. Under [DropOldest] the
+	// receive methods announce the frames discarded on the frame that
+	// follows them; a frame read from [Subscription.Frames] carries them
+	// on the next frame queued after them. Zero means no loss was seen.
+	// It is ignored when sending.
 	LostBefore uint64
 }
 ```

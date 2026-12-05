@@ -83,7 +83,7 @@ func TestC11CloseBoundedWithHeldDevice(t *testing.T) {
 
 // TestReaderAfterAbandon: a reader Close gave up on reads no more.
 func TestReaderAfterAbandon(t *testing.T) {
-	var gauge atomic.Int64
+	var gauge observe.Abandonment
 	c := &Conn{ended: make(chan struct{}), rcall: observe.NewCall(&gauge)}
 	c.rcall.Abandon()
 	c.read() // a Read would dereference the nil device

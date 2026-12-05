@@ -4,29 +4,43 @@ package canbus
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 
 	"github.com/otfabric/go-canbus/internal/observe"
 )
 
 // TestEvictEmpty: a queue the subscriber emptied meanwhile has nothing to
-// evict.
+// discard; a frame discarded is announced on the frame a receive method
+// takes next, or, once Frames was called, on the next frame queued.
 func TestEvictEmpty(t *testing.T) {
-	ch := make(chan Frame, 1)
-	if _, ok := evict(ch); ok {
-		t.Fatal("evicted from an empty queue")
+	b := &Bus{}
+	s := &Subscription{bus: b, ch: make(chan Frame, 2)}
+	lost := frameLost
+	evictOldest(s, s.ch, lost)
+	if s.pending != 0 || s.dropped.Load() != 0 {
+		t.Fatal("discarded from an empty queue")
 	}
-	ch <- Frame{ID: 7}
-	if f, ok := evict(ch); !ok || f.ID != 7 {
-		t.Fatal("evict", f, ok)
+	s.ch <- Frame{ID: 7, LostBefore: 2}
+	s.ch <- Frame{ID: 8}
+	evictOldest(s, s.ch, lost)
+	if s.pending != 3 || s.gap != 0 || s.dropped.Load() != 1 {
+		t.Fatalf("pending %d, gap %d, dropped %d", s.pending, s.gap, s.dropped.Load())
+	}
+	s.Frames()
+	if s.pending != 0 || s.carry.Load() != 3 {
+		t.Fatalf("after Frames: pending %d, carry %d", s.pending, s.carry.Load())
+	}
+	s.ch <- Frame{ID: 9}
+	evictOldest(s, s.ch, lost)
+	if s.gap != 1 || s.lost(0) != 4 || s.carry.Load() != 0 {
+		t.Fatalf("raw: gap %d, carry %d", s.gap, s.carry.Load())
 	}
 }
 
 // TestReceiveAfterAbandon: a reader Close gave up on makes no further
 // call into the transport.
 func TestReceiveAfterAbandon(t *testing.T) {
-	var gauge atomic.Int64
+	var gauge observe.Abandonment
 	b := &Bus{rcall: observe.NewCall(&gauge)}
 	b.rcall.Abandon()
 	if b.receive(&b.rd) {

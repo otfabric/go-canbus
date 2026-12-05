@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -274,7 +273,7 @@ func TestC11CloseBoundedWithStuckFlowControl(t *testing.T) {
 // TestFlowControlAfterAbandon: a receiving goroutine Close gave up on
 // sends no flow control.
 func TestFlowControlAfterAbandon(t *testing.T) {
-	var gauge atomic.Int64
+	var gauge observe.Abandonment
 	c := &Conn{cfg: Config{TimeoutBs: time.Second}, rcall: observe.NewCall(&gauge)}
 	c.rcall.Abandon()
 	c.sendFC(0) // a send would dereference the nil bus

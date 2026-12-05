@@ -44,12 +44,14 @@ observation goroutine of the connection.
 
 | Counter | Meaning |
 |---------|---------|
-| `Frame.LostBefore`, `XLFrame.LostBefore` | set on the frames a subscription delivers: the frames lost since the frame it queued before this one, from its own full queue (under `DropOldest`, older frames discarded to make room) and from the transport (`DropCounter`: kernel overflow, injected faults; those may include frames the subscription's filters would not have selected, and may have arrived just before or after this frame). Zero: no loss seen. Ignored when sending |
+| `Frame.LostBefore`, `XLFrame.LostBefore` | set on the frames a subscription delivers: the frames lost between the frame it delivered before this one and this one, from its own full queue and from the transport (`DropCounter`: kernel overflow, injected faults; those may include frames the subscription's filters would not have selected, and may have arrived just before or after this frame). Under `DropOldest`, `Receive`, `ReceiveAny` and `ReceiveXL` announce the frames discarded on the frame that follows them; a frame read from `Frames()` carries them on the next frame queued after them, which can be a later one. Zero: no loss seen. Ignored when sending |
 | `Subscription.Dropped()` | frames this subscription lost to a full queue |
 | `Bus.Stats().Dropped` | frames lost: full subscription queues (all subscriptions), the transport's drops (kernel receive queue overflow, injected faults) |
 | `Bus.Stats().ObservationsDropped` | calls into `Metrics` and log entries the observation queue had no room for, or that `Close` could not deliver within its bound |
-| `Bus.Stats().Abandoned` | calls into application code (`Metrics`, the log handler, the transport's `Receive` or `Close`) that `Close` stopped waiting for and that have not returned yet |
-| `isotp.Conn.Stats()` | `ObservationsDropped` and `Abandoned`, as for the bus |
+| `Bus.Stats().Abandoned` | calls into application code (`Metrics`, the log handler, the transport's `Receive` or `Close`, a method of the error `Receive` returned) that `Close` stopped waiting for and that have not returned yet: a gauge |
+| `Bus.Stats().AbandonedTotal` | every such call `Close` stopped waiting for, returned or not: a cumulative count that never decreases; `Abandoned` is at most `AbandonedTotal` |
+| `isotp.Conn.Stats()` | `ObservationsDropped`, `Abandoned` and `AbandonedTotal`, as for the bus |
+| `slcan.Conn.Stats()` | `Abandoned` and `AbandonedTotal` for the device calls (`Read`, the read error's methods, `SetWriteDeadline` and `Write` of the closing "C", `Close`) that `Close` stopped waiting for |
 
 ### The callback contract
 
@@ -64,8 +66,9 @@ observation goroutine of the connection.
 | Nothing configured | no observation goroutine, nothing queued | the same |
 | A callback that does not return normally | is logged at error level with the value it ended with and the stack (`WithLogger`). A panic is stopped where the bus calls it; after a `runtime.Goexit` the observation goroutine goes on on a new goroutine. Either way the next observation is delivered and the bus is not affected | the same, to `Config.Logger` |
 | The logger's handler panics or calls `runtime.Goexit` | the entry is lost; a panic is reported once more through the handler; the observation goroutine goes on (on a new goroutine after a `Goexit`) | the same |
-| An application `Transport`'s `Receive` or `Drops` calls `runtime.Goexit` | a failed receive: counted in `Stats().RxFailure`, reported to `OnError` for `receive` and logged; the reader goes on on a new goroutine after its back-off | n/a |
-| An application `Transport`'s `Receive` or `Close` that does not return | `Close` returns at the close timeout (an error wrapping `ErrTimeout` for the transport's `Close`), counted in `Stats().Abandoned` | n/a |
+| An application `Transport`'s `Receive` or `Drops`, or a method of the error `Receive` returned, calls `runtime.Goexit` | a failed receive: counted in `Stats().RxFailure`, reported to `OnError` for `receive` and logged; the reader goes on on a new goroutine after its back-off | n/a |
+| An application `Transport`'s `Receive` or `Drops`, or a method of the error `Receive` returned, panics | the reader recovers it: a failed receive (`Stats().RxFailure`, `OnError` for `receive`, logged), and the bus ends: `Done` is closed, `Err` and the subscriptions report an error naming the panic. A panic in a call `Close` abandoned only ends that reader | n/a |
+| An application `Transport`'s `Receive` or `Close`, or a method of the error `Receive` returned, that does not return | `Close` returns at the close timeout (an error wrapping `ErrTimeout` for the transport's `Close`), counted in `Stats().Abandoned` until it returns and in `Stats().AbandonedTotal` | n/a |
 
 The tests: `TestC01BlockedMetricsDoNotStallSubscriptions`,
 `TestC01BlockedLogHandlerDoesNotStallSubscriptions`,
@@ -76,11 +79,15 @@ The tests: `TestC01BlockedMetricsDoNotStallSubscriptions`,
 `TestC12NothingConfiguredNoObservationGoroutine`, `TestCallbackCallsBus`,
 `TestCallbackClosesBus`, `TestCallbackFailureLogged`,
 `TestReaderCallbackGoexit`, `TestSendCallbackGoexit`,
-`TestLogHandlerFailure`, `TestTransportGoexit`, `TestDropCounterGoexit`
-(package `canbus`); `TestC01BlockedMetricsDoNotStallReception`,
+`TestLogHandlerFailure`, `TestTransportGoexit`, `TestDropCounterGoexit`,
+`TestC10TransportErrorGoexitRestartsReader`, `TestC10TransportPanicEndsBus`,
+`TestC11CloseCountsReaderInTransportError`,
+`TestC11AbandonedTotalKeptAfterReturn` (package `canbus`);
+`TestC01BlockedMetricsDoNotStallReception`,
 `TestC01BlockedLogHandlerDoesNotStallReception`,
 `TestC01BusSendMetricsOffReceiver`, `TestC04CloseFromMetrics`,
-`TestC11CloseBoundedWithBlockedMetrics`, `TestCallbackSendsReply`,
+`TestC11CloseBoundedWithBlockedMetrics`, `TestC11CloseEndsFlowControlDelay`,
+`TestC11AbandonedTotalKeptAfterReturn`, `TestCallbackSendsReply`,
 `TestCallbackClosesConn`, `TestCallbackFailureLogged`,
 `TestReceiveCallbackGoexit`, `TestFlowControlSendGoexit`,
 `TestLoggerFailure` (package `isotp`); `internal/observe`.

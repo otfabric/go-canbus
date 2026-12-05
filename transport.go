@@ -88,7 +88,13 @@ type Stats struct {
 	// observation queue was full or Close ended it.
 	ObservationsDropped uint64
 	// Abandoned is the number of calls into application code (Metrics, a
-	// log handler, a transport's Receive or Close) that a bounded Close
-	// stopped waiting for and that have not returned yet.
+	// log handler, a transport's Receive or Close, a method of the error
+	// its Receive returned) that a bounded Close stopped waiting for and
+	// that have not returned yet: a gauge.
 	Abandoned uint64
+	// AbandonedTotal is the number of such calls Close has stopped
+	// waiting for since the bus (or transport) was created, returned or
+	// not: a cumulative count that never decreases. Abandoned is at most
+	// AbandonedTotal.
+	AbandonedTotal uint64
 }

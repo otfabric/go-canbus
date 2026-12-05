@@ -12,28 +12,28 @@ import (
 
 // TestCall: the states of a Call and its abandonment count.
 func TestCall(t *testing.T) {
-	var gauge atomic.Int64
+	var gauge Abandonment
 	c := NewCall(&gauge)
 	if !c.Enter() || !c.Leave() || c.Stopped() {
 		t.Fatal("enter and leave")
 	}
 	// Abandoned while inside: counted until it leaves.
 	c.Enter()
-	if !c.Abandon() || gauge.Load() != 1 || !c.Stopped() {
-		t.Fatalf("abandon inside: gauge %d", gauge.Load())
+	if !c.Abandon() || gauge.Now() != 1 || !c.Stopped() {
+		t.Fatalf("abandon inside: gauge %d", gauge.Now())
 	}
-	if !c.Abandon() || gauge.Load() != 1 {
+	if !c.Abandon() || gauge.Now() != 1 {
 		t.Fatal("a second Abandon counts again")
 	}
-	if c.Leave() || gauge.Load() != 0 {
-		t.Fatalf("leave after abandon: gauge %d", gauge.Load())
+	if c.Leave() || gauge.Now() != 0 || gauge.Total() != 1 {
+		t.Fatalf("leave after abandon: gauge %d, total %d", gauge.Now(), gauge.Total())
 	}
-	if c.Enter() || c.Abandon() || c.Leave() || gauge.Load() != 0 {
+	if c.Enter() || c.Abandon() || c.Leave() || gauge.Now() != 0 {
 		t.Fatal("after the abandoned call left")
 	}
 	// Abandoned while idle: no count, no further call.
 	d := NewCall(&gauge)
-	if d.Abandon() || d.Enter() || !d.Stopped() || gauge.Load() != 0 {
+	if d.Abandon() || d.Enter() || !d.Stopped() || gauge.Now() != 0 || gauge.Total() != 1 {
 		t.Fatal("abandon idle")
 	}
 }
@@ -42,7 +42,7 @@ func TestCall(t *testing.T) {
 // copy of the payload.
 func TestLaneOrderAndPayload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var gauge atomic.Int64
+		var gauge Abandonment
 		var got []int
 		var payloads []string
 		l := NewLane(4, &gauge, func(v *int, p []byte) {
@@ -71,7 +71,7 @@ func TestLaneOrderAndPayload(t *testing.T) {
 
 // TestLaneCloseNeverStarted: a lane nothing was pushed to closes at once.
 func TestLaneCloseNeverStarted(t *testing.T) {
-	var gauge atomic.Int64
+	var gauge Abandonment
 	l := NewLane(1, &gauge, func(*int, []byte) { t.Error("called") })
 	if !l.Close(time.Now()) {
 		t.Fatal("Close")
@@ -84,7 +84,7 @@ func TestLaneCloseNeverStarted(t *testing.T) {
 // starts after Close.
 func TestLaneFullAndAbandon(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var gauge atomic.Int64
+		var gauge Abandonment
 		release := make(chan struct{})
 		var calls atomic.Int32
 		l := NewLane(2, &gauge, func(v *int, _ []byte) {
@@ -104,13 +104,13 @@ func TestLaneFullAndAbandon(t *testing.T) {
 		if l.Close(start.Add(time.Second)) {
 			t.Fatal("Close reported everything delivered")
 		}
-		if time.Since(start) != time.Second || gauge.Load() != 1 || l.Dropped() != 3 {
-			t.Fatalf("after Close: gauge %d, dropped %d", gauge.Load(), l.Dropped())
+		if time.Since(start) != time.Second || gauge.Now() != 1 || l.Dropped() != 3 {
+			t.Fatalf("after Close: gauge %d, dropped %d", gauge.Now(), l.Dropped())
 		}
 		close(release)
 		synctest.Wait()
-		if gauge.Load() != 0 || calls.Load() != 1 {
-			t.Fatalf("after the call returned: gauge %d, calls %d", gauge.Load(), calls.Load())
+		if gauge.Now() != 0 || calls.Load() != 1 {
+			t.Fatalf("after the call returned: gauge %d, calls %d", gauge.Now(), calls.Load())
 		}
 	})
 }
@@ -120,7 +120,7 @@ func TestLaneFullAndAbandon(t *testing.T) {
 // after Close abandoned it ends the lane.
 func TestLaneGoexit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var gauge atomic.Int64
+		var gauge Abandonment
 		var got []int
 		release := make(chan struct{})
 		l := NewLane(4, &gauge, func(v *int, _ []byte) {
@@ -142,13 +142,13 @@ func TestLaneGoexit(t *testing.T) {
 		l.Push(2, nil)
 		synctest.Wait()
 		l.Close(time.Now().Add(time.Millisecond))
-		if gauge.Load() != 1 {
-			t.Fatalf("gauge %d", gauge.Load())
+		if gauge.Now() != 1 {
+			t.Fatalf("gauge %d", gauge.Now())
 		}
 		close(release)
 		synctest.Wait()
-		if gauge.Load() != 0 || len(got) != 3 {
-			t.Fatalf("after the abandoned Goexit: gauge %d, %v", gauge.Load(), got)
+		if gauge.Now() != 0 || len(got) != 3 {
+			t.Fatalf("after the abandoned Goexit: gauge %d, %v", gauge.Now(), got)
 		}
 	})
 }
@@ -156,7 +156,7 @@ func TestLaneGoexit(t *testing.T) {
 // TestLaneCloseRace: an observation taken from the queue after Close gave
 // up is not delivered, and is counted.
 func TestLaneCloseRace(t *testing.T) {
-	var gauge atomic.Int64
+	var gauge Abandonment
 	l := NewLane(2, &gauge, func(*int, []byte) { t.Error("delivered after Close") })
 	l.mu.Lock()
 	l.running = true // as if the goroutine were about to take it
@@ -176,7 +176,7 @@ func TestLaneCloseRace(t *testing.T) {
 // observations queued behind it when they finish before its deadline.
 func TestLaneCloseDrains(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var gauge atomic.Int64
+		var gauge Abandonment
 		release := make(chan struct{})
 		var got []int
 		l := NewLane(4, &gauge, func(v *int, _ []byte) {
@@ -192,8 +192,8 @@ func TestLaneCloseDrains(t *testing.T) {
 		go func() { res <- l.Close(time.Now().Add(time.Hour)) }()
 		synctest.Wait()
 		close(release)
-		if !<-res || len(got) != 2 || gauge.Load() != 0 || l.Dropped() != 0 {
-			t.Fatalf("drain: %v, gauge %d, dropped %d", got, gauge.Load(), l.Dropped())
+		if !<-res || len(got) != 2 || gauge.Now() != 0 || l.Dropped() != 0 {
+			t.Fatalf("drain: %v, gauge %d, dropped %d", got, gauge.Now(), l.Dropped())
 		}
 	})
 }
@@ -203,7 +203,7 @@ func TestLaneCloseDrains(t *testing.T) {
 // goroutine gives the exited value.
 func TestRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var gauge atomic.Int64
+		var gauge Abandonment
 		if v, ok := Run(&gauge, time.Now().Add(time.Second), -1, func() int { return 7 }); !ok || v != 7 {
 			t.Fatalf("in time: %d %v", v, ok)
 		}
@@ -212,13 +212,13 @@ func TestRun(t *testing.T) {
 		}
 		release := make(chan struct{})
 		start := time.Now()
-		if _, ok := Run(&gauge, start.Add(time.Second), -1, func() int { <-release; return 1 }); ok || time.Since(start) != time.Second || gauge.Load() != 1 {
-			t.Fatalf("abandoned: %v, gauge %d", ok, gauge.Load())
+		if _, ok := Run(&gauge, start.Add(time.Second), -1, func() int { <-release; return 1 }); ok || time.Since(start) != time.Second || gauge.Now() != 1 {
+			t.Fatalf("abandoned: %v, gauge %d", ok, gauge.Now())
 		}
 		close(release)
 		synctest.Wait()
-		if gauge.Load() != 0 {
-			t.Fatalf("after it returned: gauge %d", gauge.Load())
+		if gauge.Now() != 0 || gauge.Total() != 1 {
+			t.Fatalf("after it returned: gauge %d, total %d", gauge.Now(), gauge.Total())
 		}
 	})
 }
@@ -227,12 +227,12 @@ func TestRun(t *testing.T) {
 // but before it is abandoned gives its result.
 func TestRunReturnsAtDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var gauge atomic.Int64
+		var gauge Abandonment
 		release := make(chan struct{})
 		testHookBeforeAbandon = func() { close(release); synctest.Wait() }
 		defer func() { testHookBeforeAbandon = nil }()
-		if v, ok := Run(&gauge, time.Now().Add(time.Second), -1, func() int { <-release; return 3 }); !ok || v != 3 || gauge.Load() != 0 {
-			t.Fatalf("%d %v, gauge %d", v, ok, gauge.Load())
+		if v, ok := Run(&gauge, time.Now().Add(time.Second), -1, func() int { <-release; return 3 }); !ok || v != 3 || gauge.Now() != 0 {
+			t.Fatalf("%d %v, gauge %d", v, ok, gauge.Now())
 		}
 	})
 }

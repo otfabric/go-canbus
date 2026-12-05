@@ -53,6 +53,11 @@ const DefaultObservationQueueSize = 1024
 // set it.
 const DefaultCloseTimeout = time.Second
 
+// MaxCloseTimeout is the largest close timeout [WithCloseTimeout] accepts.
+// Close is bounded so that a shutdown cannot hang on application code;
+// a bound longer than this would be one in name only.
+const MaxCloseTimeout = time.Minute
+
 // Bus shares one [Transport] between many users. A single reader
 // goroutine receives every frame and hands a copy to each [Subscription]
 // whose filters it passes; Send may be called from any goroutine.
@@ -83,7 +88,7 @@ type Bus struct {
 	obsSize      int
 	obsDropped   uint64 // observation drops already logged (the observation goroutine's)
 	closeTimeout time.Duration
-	abandoned    atomic.Int64
+	abandoned    observe.Abandonment
 	rcall        *observe.Call // the reader's calls into the transport
 
 	ctx    context.Context
@@ -149,10 +154,11 @@ func WithObservationQueueSize(n int) Option {
 
 // WithCloseTimeout bounds [Bus.Close] (default [DefaultCloseTimeout]): how
 // long it waits for the transport's Close, for the reader and for the
-// observations still queued. d must be positive.
+// observations still queued. d must be positive and at most
+// [MaxCloseTimeout].
 func WithCloseTimeout(d time.Duration) Option {
 	return func(b *Bus) error {
-		if d <= 0 {
+		if d <= 0 || d > MaxCloseTimeout {
 			return fmt.Errorf("%w: close timeout %v", ErrInvalidOption, d)
 		}
 		b.closeTimeout = d
@@ -320,9 +326,8 @@ func (b *Bus) Stats() Stats {
 	if b.obs != nil {
 		st.ObservationsDropped = b.obs.Dropped()
 	}
-	if n := b.abandoned.Load(); n > 0 {
-		st.Abandoned = uint64(n)
-	}
+	st.Abandoned = b.abandoned.Now() // before the total: never above it
+	st.AbandonedTotal = b.abandoned.Total()
 	return st
 }
 
@@ -342,10 +347,11 @@ func (b *Bus) Done() <-chan struct{} { return b.done }
 // Close stops the reader, closes every subscription and the transport,
 // and delivers the observations still queued. It waits for each at most
 // until the close timeout ([WithCloseTimeout]) after it started: a
-// transport's Close or Receive, or a [Metrics] callback or log handler,
-// that has not returned by then is abandoned (counted in
-// [Stats].Abandoned until it returns; nothing the bus does depends on its
-// result), and the observations still queued are dropped and counted.
+// transport's Close or Receive (a method of the error Receive returned
+// included), or a [Metrics] callback or log handler, that has not returned
+// by then is abandoned (counted in [Stats].Abandoned until it returns and
+// in [Stats].AbandonedTotal; nothing the bus does depends on its result),
+// and the observations still queued are dropped and counted.
 //
 // Close returns the error of the transport's Close, or an error wrapping
 // [ErrTimeout] when that Close did not return in time. Close is safe to
@@ -403,19 +409,35 @@ func (b *Bus) push(o observation, payload []byte) {
 }
 
 // run is the reader goroutine. It calls no application code but the
-// transport, which may end the goroutine with runtime.Goexit: the reader
-// then goes on on a new goroutine, after that call (its state is in
-// b.rd), unless Close abandoned it meanwhile.
+// transport: its Receive, ReceiveAny and Drops, and the methods of the
+// error Receive returned (errors.Is), all between rcall's Enter and Leave.
+// That code may end the goroutine with runtime.Goexit: the reader then
+// goes on on a new goroutine, after that call (its state is in b.rd). It
+// may panic: the reader recovers, counts a failed receive and ends the
+// bus with an error naming the panic. Either way, when Close abandoned
+// the call meanwhile, the reader ends.
 func (b *Bus) run() {
 	returned := false
 	defer func() {
-		if !returned && b.rcall.Leave() {
+		if returned {
+			b.closeSubs()
+			close(b.done)
+			return
+		}
+		var p any
+		if b.rd.inTransport {
+			p = recover() // nil after a runtime.Goexit
+		}
+		if !b.rcall.Leave() {
+			close(b.done) // Close abandoned the call and ends the subscriptions
+			return
+		}
+		if p == nil {
 			go b.run()
 			return
 		}
-		if returned {
-			b.closeSubs()
-		}
+		b.transportPanicked(p)
+		b.closeSubs()
 		close(b.done)
 	}()
 	b.read(&b.rd)
@@ -423,8 +445,38 @@ func (b *Bus) run() {
 }
 
 // errTransportExited is the receive error the reader reports when the
-// transport's Receive or Drops ended the reader goroutine.
+// transport's Receive or Drops, or a method of the error Receive returned,
+// ended the reader goroutine.
 var errTransportExited = errors.New("canbus: the transport ended the reader goroutine (runtime.Goexit)")
+
+// transportPanic is the error a bus ends with when its transport's
+// Receive, ReceiveAny or Drops, or a method of the error Receive
+// returned, panicked on the reader. Its message formats the panic value
+// only when asked, on the asking goroutine.
+type transportPanic struct{ value any }
+
+func (e *transportPanic) Error() string {
+	return fmt.Sprintf("canbus: the transport panicked on the reader: %v", e.value)
+}
+
+// transportPanicked records a panic of the transport on the reader: a
+// failed receive, reported to Metrics and the logger, and the reason the
+// bus ends.
+func (b *Bus) transportPanicked(p any) {
+	err := &transportPanic{value: p}
+	b.rxFailures.Add(1)
+	if b.observe {
+		b.push(observation{kind: reportError, op: "receive", err: err}, nil)
+	}
+	if b.logs {
+		b.push(observation{kind: reportErrorLog, err: err}, nil)
+	}
+	b.mu.Lock()
+	if b.err == nil {
+		b.err = err
+	}
+	b.mu.Unlock()
+}
 
 // readerStage is the step the reader takes next.
 type readerStage uint8
@@ -521,7 +573,7 @@ func (b *Bus) read(rd *reader) {
 	if rd.inTransport {
 		// The transport ended the previous goroutine: a failed receive.
 		rd.inTransport = false
-		b.receiveFailed(rd, errTransportExited)
+		b.receiveFailed(rd, errTransportExited, false)
 	}
 	for {
 		switch rd.stage {
@@ -592,12 +644,20 @@ func (b *Bus) receive(rd *reader) bool {
 			}
 		}
 	}
+	// The error's methods are the transport's code: classify it before
+	// leaving the transport, so that Close counts a call that does not
+	// return and a runtime.Goexit or panic there is handled as in Receive.
+	var closed, down bool
+	if err != nil {
+		closed = b.ctx.Err() != nil || errors.Is(err, ErrClosed)
+		down = !closed && errors.Is(err, ErrInterfaceDown)
+	}
 	rd.inTransport = false
 	if !b.rcall.Leave() {
 		return false // Close abandoned the reader while it was in the transport
 	}
 	if err != nil {
-		if b.ctx.Err() != nil || errors.Is(err, ErrClosed) {
+		if closed {
 			b.mu.Lock()
 			if b.err == nil {
 				b.err = err
@@ -605,7 +665,7 @@ func (b *Bus) receive(rd *reader) bool {
 			b.mu.Unlock()
 			return false
 		}
-		b.receiveFailed(rd, err)
+		b.receiveFailed(rd, err, down)
 		return true
 	}
 	rd.backoff = 0
@@ -635,9 +695,9 @@ func (b *Bus) receive(rd *reader) bool {
 	return true
 }
 
-// receiveFailed records a receive that failed with err; the reader backs
-// off before the next.
-func (b *Bus) receiveFailed(rd *reader, err error) {
+// receiveFailed records a receive that failed with err (down: it wraps
+// ErrInterfaceDown); the reader backs off before the next.
+func (b *Bus) receiveFailed(rd *reader, err error, down bool) {
 	b.rxFailures.Add(1)
 	if b.observe {
 		b.push(observation{kind: reportError, op: "receive", err: err}, nil)
@@ -645,7 +705,7 @@ func (b *Bus) receiveFailed(rd *reader, err error) {
 	if b.logs {
 		b.push(observation{kind: reportErrorLog, err: err}, nil)
 	}
-	if errors.Is(err, ErrInterfaceDown) {
+	if down {
 		b.setState(StateDown)
 	}
 	rd.backoff = min(max(2*rd.backoff, time.Millisecond), time.Second)
@@ -738,7 +798,8 @@ func WithoutEcho() SubscribeOption {
 // Subscribe adds a subscription. It returns [ErrClosed] when the bus is
 // closed.
 func (b *Bus) Subscribe(opts ...SubscribeOption) (*Subscription, error) {
-	s := &Subscription{bus: b, capacity: DefaultQueueSize, overflow: DropOldest, done: make(chan struct{})}
+	s := &Subscription{bus: b, capacity: DefaultQueueSize, overflow: DropOldest, done: make(chan struct{}),
+		ready: make(chan struct{}, 1)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -802,15 +863,34 @@ type Subscription struct {
 	// The reader's: the frames lost since the last frame queued, and the
 	// transport's drop total when it was queued.
 	gap, seen uint64
+
+	// Under DropOldest the reader discards the head of the queue, so the
+	// loss precedes the frame the consumer takes next, which is already
+	// queued: the receive methods add it when they take that frame. qmu
+	// orders a discard with a take.
+	qmu     sync.Mutex
+	pending uint64        // under qmu: discarded since the consumer's last take
+	raw     atomic.Bool   // Frames was called: the reader announces discards itself
+	carry   atomic.Uint64 // pending handed to the reader when Frames is first called
+	ready   chan struct{} // a frame was queued: wakes a waiting receive
 }
 
 // lost returns the LostBefore of the next frame queued when the
 // transport's drop total is tdrops.
-func (s *Subscription) lost(tdrops uint64) uint64 { return s.gap + (tdrops - s.seen) }
+func (s *Subscription) lost(tdrops uint64) uint64 {
+	if s.carry.Load() != 0 {
+		s.gap += s.carry.Swap(0)
+	}
+	return s.gap + (tdrops - s.seen)
+}
 
 // queued records that a frame was queued.
 func (s *Subscription) queued(tdrops uint64) {
 	s.gap, s.seen = 0, tdrops
+	select {
+	case s.ready <- struct{}{}:
+	default:
+	}
 	if s.bus.observe {
 		s.bus.push(observation{kind: reportQueue, depth: len(s.ch) + len(s.ach), capacity: s.capacity}, nil)
 	}
@@ -858,7 +938,7 @@ func (a *anyFrame) setLost(n uint64) {
 	}
 }
 
-func (a *anyFrame) lostBefore() uint64 {
+func (a anyFrame) lostBefore() uint64 {
 	if a.xl {
 		return a.x.LostBefore
 	}
@@ -893,22 +973,34 @@ func (s *Subscription) enqueue(v *Frame, tdrops uint64) bool {
 			s.drop()
 			return false
 		}
-		if old, ok := evict(s.ch); ok {
-			s.gap += old.LostBefore // lost before the frame dropped now
-			s.drop()
-		}
+		evictOldest(s, s.ch, frameLost)
 	}
 }
 
-// evict takes the oldest frame of a full queue. It reports false when the
-// subscriber took it meanwhile; there is room then.
-func evict[T any](ch chan T) (T, bool) {
+// evictOldest discards the oldest frame of a full queue, unless the
+// subscriber took it meanwhile (there is room then). The frame and the
+// losses it carried precede the frame now at the head: they are added to
+// it when a receive method takes it, or, once Frames was called, to the
+// next frame queued.
+func evictOldest[T any](s *Subscription, ch chan T, lostBefore func(T) uint64) {
+	s.qmu.Lock()
+	var old T
+	ok := true
 	select {
-	case v := <-ch:
-		return v, true
+	case old = <-ch:
 	default:
-		var zero T
-		return zero, false
+		ok = false
+	}
+	if ok {
+		if s.raw.Load() {
+			s.gap += 1 + lostBefore(old)
+		} else {
+			s.pending += 1 + lostBefore(old)
+		}
+	}
+	s.qmu.Unlock()
+	if ok {
+		s.countDrop()
 	}
 }
 
@@ -925,16 +1017,19 @@ func (s *Subscription) enqueueAny(a *anyFrame, tdrops uint64) bool {
 			s.drop()
 			return false
 		}
-		if old, ok := evict(s.ach); ok {
-			s.gap += old.lostBefore()
-			s.drop()
-		}
+		evictOldest(s, s.ach, anyFrame.lostBefore)
 	}
 }
 
-// drop counts a frame this subscription lost.
+// drop counts a frame this subscription lost, announced on the next frame
+// queued.
 func (s *Subscription) drop() {
 	s.gap++
+	s.countDrop()
+}
+
+// countDrop counts a frame this subscription lost.
+func (s *Subscription) countDrop() {
 	s.dropped.Add(1)
 	s.bus.dropped.Add(1)
 	if s.bus.observe {
@@ -942,28 +1037,53 @@ func (s *Subscription) drop() {
 	}
 }
 
-// receive takes the next value of a queue, like [Subscription.Receive].
-func receive[T any](ctx context.Context, s *Subscription, ch chan T) (T, error) {
-	var zero T
+// take takes the next value of a queue, if any, with the frames
+// discarded before it added (addLost).
+func take[T any](s *Subscription, ch chan T, addLost func(T, uint64) T) (T, bool) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
 	select {
 	case v := <-ch:
-		return v, nil
-	default:
-	}
-	select {
-	case v := <-ch:
-		return v, nil
-	case <-s.done:
-		select {
-		case v := <-ch:
-			return v, nil
-		default:
-			return zero, s.Err()
+		if s.pending > 0 {
+			v = addLost(v, s.pending)
+			s.pending = 0
 		}
-	case <-ctx.Done():
-		return zero, ctx.Err()
+		return v, true
+	default:
+		var zero T
+		return zero, false
 	}
 }
+
+// receive takes the next value of a queue, like [Subscription.Receive].
+func receive[T any](ctx context.Context, s *Subscription, ch chan T, addLost func(T, uint64) T) (T, error) {
+	var zero T
+	for {
+		if v, ok := take(s, ch, addLost); ok {
+			return v, nil
+		}
+		select {
+		case <-s.done: // ended, and nothing is left in the queue
+			return zero, s.Err()
+		default:
+		}
+		select {
+		case <-s.ready:
+		case <-s.done: // take what was queued before the end
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		}
+	}
+}
+
+// The values pass by copy: a pointer through a func value would move
+// them to the heap.
+
+func frameLost(f Frame) uint64 { return f.LostBefore }
+
+func addLostFrame(f Frame, n uint64) Frame { f.LostBefore += n; return f }
+
+func addLostAny(a anyFrame, n uint64) anyFrame { a.setLost(a.lostBefore() + n); return a }
 
 // Receive returns the next frame. It returns the context's error when ctx
 // ends first, and, once the queue is empty, [ErrClosed] after Close or
@@ -971,10 +1091,10 @@ func receive[T any](ctx context.Context, s *Subscription, ch chan T) (T, error) 
 // skips CAN XL frames: use [Subscription.ReceiveAny].
 func (s *Subscription) Receive(ctx context.Context) (Frame, error) {
 	if !s.xl {
-		return receive(ctx, s, s.ch)
+		return receive(ctx, s, s.ch, addLostFrame)
 	}
 	for {
-		a, err := receive(ctx, s, s.ach)
+		a, err := receive(ctx, s, s.ach, addLostAny)
 		if err != nil || !a.xl {
 			return a.f, err
 		}
@@ -989,7 +1109,7 @@ func (s *Subscription) ReceiveXL(ctx context.Context) (XLFrame, error) {
 		return XLFrame{}, fmt.Errorf("%w: subscription opened without WithXL", ErrUnsupported)
 	}
 	for {
-		a, err := receive(ctx, s, s.ach)
+		a, err := receive(ctx, s, s.ach, addLostAny)
 		if err != nil || a.xl {
 			return a.x, err
 		}
@@ -1002,10 +1122,10 @@ func (s *Subscription) ReceiveXL(ctx context.Context) (XLFrame, error) {
 // afterwards). Without [WithXL] it is [Subscription.Receive] into f.
 func (s *Subscription) ReceiveAny(ctx context.Context, f *Frame, x *XLFrame) (xl bool, err error) {
 	if !s.xl {
-		*f, err = receive(ctx, s, s.ch)
+		*f, err = receive(ctx, s, s.ch, addLostFrame)
 		return false, err
 	}
-	a, err := receive(ctx, s, s.ach)
+	a, err := receive(ctx, s, s.ach, addLostAny)
 	if err != nil {
 		return false, err
 	}
@@ -1021,7 +1141,24 @@ func (s *Subscription) ReceiveAny(ctx context.Context, f *Frame, x *XLFrame) (xl
 // together with [Subscription.Done]. The channel is never closed. A
 // subscription opened [WithXL] has none (nil): use
 // [Subscription.ReceiveAny].
-func (s *Subscription) Frames() <-chan Frame { return s.ch }
+//
+// A frame read from the channel is the frame as queued: under
+// [DropOldest], once Frames was called, the frames discarded to make
+// room are announced on the next frame queued after them, which can be a
+// later frame than the one that follows them. The receive methods
+// announce them on the frame that follows them.
+func (s *Subscription) Frames() <-chan Frame {
+	if !s.raw.Load() {
+		s.qmu.Lock()
+		if !s.raw.Load() {
+			s.raw.Store(true)
+			s.carry.Add(s.pending)
+			s.pending = 0
+		}
+		s.qmu.Unlock()
+	}
+	return s.ch
+}
 
 // Done returns a channel closed when the subscription ends.
 func (s *Subscription) Done() <-chan struct{} { return s.done }

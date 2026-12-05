@@ -107,7 +107,7 @@ type Conn struct {
 
 	txFrames, txBytes, rxFrames, rxBytes, rxErrors, dropped, txErrors, rxFailures atomic.Uint64
 
-	abandoned atomic.Int64
+	abandoned observe.Abandonment
 	rcall     *observe.Call // the reader's calls of rw.Read
 }
 
@@ -213,6 +213,10 @@ func (c *Conn) read() {
 			return // Close gave up on the reader
 		}
 		n, err := c.rw.Read(buf)
+		// The error's methods are the device's code: classify it before
+		// leaving the device, so that Close counts a call that does not
+		// return.
+		timedOut := err != nil && timeout(err)
 		if !c.rcall.Leave() {
 			return
 		}
@@ -241,7 +245,7 @@ func (c *Conn) read() {
 			}
 		}
 		if err != nil {
-			if !timeout(err) {
+			if !timedOut {
 				c.readErr = err
 				return
 			}
@@ -414,42 +418,48 @@ func (c *Conn) writeCtx(ctx context.Context, b []byte) (int, error) {
 // closeWriteTimeout bounds the closing "C" that Close sends.
 const closeWriteTimeout = 100 * time.Millisecond
 
-// sendClose writes "C" unless a write is in progress, giving it at most
-// closeWriteTimeout: Close must not wait on a peer that stopped
-// reading. The write may outlive the call; closing rw ends it.
-func (c *Conn) sendClose() {
+// sendClose writes "C" unless a write is in progress. Close must not wait
+// on a peer that stopped reading: the device's SetWriteDeadline and Write
+// run on a goroutine of their own, given closeWriteTimeout, or, once the
+// device took a write deadline that ends the write, until Close's
+// deadline. A call still running then is abandoned and counted until it
+// returns; closing rw ends a write.
+func (c *Conn) sendClose(deadline time.Time) {
 	select {
 	case c.wsem <- struct{}{}:
 	default:
 		return // a Send is writing: the stream is closed under it
 	}
-	wd, hasDeadline := c.rw.(writeDeadliner)
-	if hasDeadline {
-		hasDeadline = wd.SetWriteDeadline(time.Now().Add(closeWriteTimeout)) == nil
-	}
 	written := make(chan struct{})
+	timed := make(chan struct{}) // closed once the write has a deadline
 	call := observe.NewCall(&c.abandoned)
 	call.Enter()
 	go func() {
 		defer func() { <-c.wsem }()
 		defer close(written)
 		defer call.Leave()
+		if wd, ok := c.rw.(writeDeadliner); ok && wd.SetWriteDeadline(time.Now().Add(closeWriteTimeout)) == nil {
+			close(timed)
+		}
 		b := []byte("C\r")
 		if c.partial {
 			b = []byte("\rC\r")
 		}
 		_, _ = c.rw.Write(b)
 	}()
-	bound := closeWriteTimeout
-	if hasDeadline {
-		bound = CloseTimeout // the deadline ends the write: wait for it, but not without bound
-	}
-	t := time.NewTimer(bound)
+	t := time.NewTimer(closeWriteTimeout)
 	defer t.Stop()
-	select {
-	case <-written:
-	case <-t.C:
-		call.Abandon() // rw.Close below ends it, or it is counted until it returns
+	for {
+		select {
+		case <-written:
+			return
+		case <-timed:
+			timed = nil
+			t.Reset(time.Until(deadline)) // the deadline ends the write: wait for it, but not without bound
+		case <-t.C:
+			call.Abandon() // rw.Close below ends it, or it is counted until it returns
+			return
+		}
 	}
 }
 
@@ -485,12 +495,15 @@ func (c *Conn) Receive(ctx context.Context, f *canbus.Frame) error {
 
 // Close sends "C" (unless NoCommands) and closes the device. It does not
 // wait on the peer: the "C" is skipped while a Send is writing and given
-// at most 100 ms otherwise; the device is closed regardless, which ends
-// a write still blocked. Once the device is gone, errors of closing it
+// at most 100 ms otherwise, or, on a device with write deadlines, until
+// the write's deadline ends it, within [CloseTimeout]; a device whose
+// SetWriteDeadline or Write does not return by then is abandoned and
+// counted. The device is closed regardless, which ends a write still
+// blocked. Once the device is gone, errors of closing it
 // are not reported. Close waits for the reader's Read of the device and
 // for the device's Close at most [CloseTimeout] after it started: one
-// still running then is abandoned and counted ([canbus.Stats].Abandoned)
-// until it returns, and Close then returns an error wrapping
+// still running then is abandoned and counted ([canbus.Stats].Abandoned
+// until it returns, and AbandonedTotal), and Close then returns an error wrapping
 // [canbus.ErrTimeout] if the device's Close did not return. Blocked Send
 // and Receive calls return [canbus.ErrClosed]. Close is safe to call more
 // than once and from multiple goroutines; a call made while another one
@@ -501,7 +514,7 @@ func (c *Conn) Close() error {
 		deadline := time.Now().Add(CloseTimeout)
 		close(c.done)
 		if !c.cfg.NoCommands {
-			c.sendClose()
+			c.sendClose(deadline)
 		}
 		// Once the device is gone, closing it may fail (a hung-up tty
 		// cannot restore its settings): that is not reported.
@@ -570,9 +583,8 @@ func (c *Conn) Capabilities() canbus.Capabilities {
 func (c *Conn) Stats() canbus.Stats {
 	st := canbus.Stats{TxFrames: c.txFrames.Load(), TxBytes: c.txBytes.Load(), RxFrames: c.rxFrames.Load(), RxErrors: c.rxErrors.Load(),
 		RxBytes: c.rxBytes.Load(), Dropped: c.dropped.Load(), TxErrors: c.txErrors.Load(), RxFailure: c.rxFailures.Load()}
-	if n := c.abandoned.Load(); n > 0 {
-		st.Abandoned = uint64(n)
-	}
+	st.Abandoned = c.abandoned.Now() // before the total: never above it
+	st.AbandonedTotal = c.abandoned.Total()
 	return st
 }
 
