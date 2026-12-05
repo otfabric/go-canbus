@@ -22,15 +22,9 @@ next frame it delivers (`Frame.LostBefore`), and keeps the newest frames
 by default (`DropOldest`). `Close` of a `Bus`, an `isotp.Conn` and an
 `slcan.Conn` is bounded and counts what it stopped waiting for.
 
-This release closes GHSA-m2wv-m64m-9hc9 (a blocking `Metrics` callback,
-log handler or `Block` subscriber stalled every subscription of a bus;
-affected versions v0.1.0 to v0.11.3). Policy 1.8 review
+Policy 1.8 review
 (otfabric/engineering `audit/reviews/policy-1.8/go-canbus.md`): it closes
 CANB-1, CANB-3, CANB-4 and CANB-5.
-
-### Security
-
-- GHSA-m2wv-m64m-9hc9: `canbus` called `Metrics` and the logger's handler (`Enabled` included) on the bus reader, and the `Block` policy made the reader wait for a full subscription. Frames from any node on the bus decide when that code runs, so a callback, handler or subscriber that waited held up every subscription of the bus (for a CANopen stack: NMT, heartbeat, SDO, PDO and EMCY at once) until the kernel queue overflowed. `isotp.Conn` called its `Metrics` and logger on its receiving goroutine, and the bus's send `Metrics` ran on that goroutine for the flow controls it sends, so a waiting callback stopped reception and the connection's own transfers. Fixed as described under Breaking; no option restores the old behaviour.
 
 ### Breaking
 
