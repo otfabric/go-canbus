@@ -82,4 +82,13 @@ type Stats struct {
 	Dropped   uint64 // frames lost: kernel receive queue overflow, full subscription queues, injected faults
 	TxErrors  uint64 // failed send attempts
 	RxFailure uint64 // failed receive attempts other than cancellation
+
+	// ObservationsDropped counts the calls into Metrics and the log
+	// records of a [Bus] (or a transport) that were not made because its
+	// observation queue was full or Close ended it.
+	ObservationsDropped uint64
+	// Abandoned is the number of calls into application code (Metrics, a
+	// log handler, a transport's Receive or Close) that a bounded Close
+	// stopped waiting for and that have not returned yet.
+	Abandoned uint64
 }

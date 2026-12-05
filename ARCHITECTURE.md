@@ -94,8 +94,12 @@ goroutines. Optional interfaces: `XLTransport` (CAN XL frames),
 
 `Bus` wraps one Transport for many users: a single reader goroutine fans
 received frames out to `Subscription`s, each with its own software filter
-set and bounded queue (overflow policy: drop newest (default), drop oldest
-or block). `Bus.Send` is safe for concurrent use. Subscriptions may be added
+set and bounded queue (overflow policy: drop oldest, so the queue keeps
+the newest frames (default), or drop newest; `Block` is deprecated and
+drops the newest). The reader never
+waits for a subscriber: a frame that does not fit is lost for that
+subscription, counted, and announced on the next frame it delivers
+(`Frame.LostBefore`). `Bus.Send` is safe for concurrent use. Subscriptions may be added
 and closed at any time; closing the Bus closes all subscriptions and the
 Transport. Ownership: the Bus owns its Transport after `NewBus`.
 
@@ -118,15 +122,20 @@ with `errors.Is` / `errors.As`.
 Logging uses `*slog.Logger` (nil = silent). `Metrics` is a callback
 interface (frames/bytes sent and received, drops by reason, queue depth,
 errors, state changes; `isotp.Metrics` for ISO-TP messages); embed
-`NopMetrics`. The callbacks of received frames run on the reader goroutine
-of the bus: they may call the bus, they start a `Close` with `go`, and
-one that does not return normally is logged and the bus goes on. The
-reader keeps its state in the `Bus` and records each call into
-application code (`Metrics`, the logger, an application `Transport`)
-before it makes it, so after a `runtime.Goexit` in that code a new
-reader goroutine goes on after the call; the logger's handler is guarded
-against panics (`internal/logguard`). `isotp.Conn` does the same on its
-receiving goroutine
+`NopMetrics`. No protocol goroutine runs `Metrics` or the logger: the
+reader and `Send` queue an owned copy of each observation for the bus's
+observation goroutine (`internal/observe`), a bounded queue that drops
+and counts what does not fit. A callback that waits holds up only the
+callbacks after it. A callback may call the bus; one that does not
+return normally is logged and the observation goroutine goes on, on a
+new goroutine after a `runtime.Goexit`; the logger's handler is guarded
+against panics (`internal/logguard`). The reader's only application code
+is an application `Transport`: it records each call before it makes it,
+so after a `runtime.Goexit` there a new reader goroutine goes on. `Close`
+is bounded (`WithCloseTimeout`): a transport call, callback or log
+handler that has not returned by then is abandoned and counted
+(`Stats().Abandoned`). `isotp.Conn` has its own observation goroutine
+and bounded `Close`
 ([OBSERVABILITY.md](OBSERVABILITY.md#the-callback-contract)).
 
 ## Package `socketcan` (Linux)

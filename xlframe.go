@@ -77,6 +77,16 @@ type XLFrame struct {
 	// Echo reports that the frame is the receiving socket's own
 	// transmission.
 	Echo bool
+	// LostBefore is set by a [Subscription] on the frames it delivers:
+	// the number of frames lost since the frame it queued before this
+	// one. It counts the frames the subscription's full queue lost (also
+	// in [Subscription.Dropped]; under [DropOldest] they are older frames
+	// discarded to make room for this one) and the frames the transport
+	// reported lost ([DropCounter]) since then, which may include frames
+	// the subscription's filters would not have selected and may have
+	// arrived just before or after this frame. Zero means no loss was
+	// seen. It is ignored when sending.
+	LostBefore uint64
 }
 
 // Clone returns a copy of f with its own payload storage.

@@ -46,7 +46,12 @@ type Config struct {
 	// QueueSize is the capacity of the bus's delivery queue (default
 	// 4096). Send blocks while it is full.
 	QueueSize int
-	// Clock returns the receive timestamp of frames (default time.Now).
+	// Clock returns the receive timestamp of frames. It is called on the
+	// goroutine that queues the frame (Send, SendXL, Inject…), before the
+	// frame waits for its turn, never on the bus's delivery goroutine, so a
+	// Clock that blocks or ends its goroutine affects only that call; a
+	// delayed frame's timestamp includes its delay. Without it (the
+	// default) frames are stamped with time.Now as they are delivered.
 	Clock func() time.Time
 }
 
@@ -66,7 +71,7 @@ type Faults struct {
 // Bus is an in-memory CAN bus. Its methods are safe for concurrent use.
 type Bus struct {
 	name  string
-	clock func() time.Time
+	clock func() time.Time // Config.Clock, or nil
 
 	// sendSem is held by the one frame being queued: it orders the fault
 	// decisions with the queueing. A channel rather than a mutex, so that
@@ -94,6 +99,7 @@ type item struct {
 	x     *canbus.XLFrame // a CAN XL frame instead of f; the bus's own copy
 	from  *Port           // nil for injected frames
 	delay time.Duration
+	at    time.Time // the Clock's timestamp, when one is configured
 }
 
 // entry is one frame in a port's receive queue: f, or the CAN XL frame x
@@ -114,9 +120,6 @@ func New(cfg Config) *Bus {
 	}
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = 4096
-	}
-	if cfg.Clock == nil {
-		cfg.Clock = time.Now
 	}
 	b := &Bus{
 		name:    cfg.Name,
@@ -233,6 +236,13 @@ func (b *Bus) enqueue(ctx context.Context, it item, closed <-chan struct{}) erro
 	if err := b.usable(); err != nil {
 		return err
 	}
+	it.f.LostBefore = 0 // receive metadata of a subscription, never sent
+	if it.x != nil {
+		it.x.LostBefore = 0
+	}
+	if b.clock != nil {
+		it.at = b.clock() // on the sender, holding nothing
+	}
 	select {
 	case b.sendSem <- struct{}{}:
 	case <-b.stop:
@@ -293,6 +303,9 @@ func (b *Bus) applyFaults(it *item) (n int, ok bool) {
 	}
 	if pDelay < fl.Delay {
 		it.delay = fl.DelayBy
+		if !it.at.IsZero() {
+			it.at = it.at.Add(fl.DelayBy)
+		}
 		b.delayed.Add(1)
 	}
 	if pCorrupt < fl.Corrupt && it.x != nil {
@@ -342,7 +355,10 @@ func (b *Bus) deliver(it *item) {
 	}
 	ports := append([]*Port(nil), b.ports...)
 	b.mu.Unlock()
-	now := b.clock()
+	now := it.at
+	if b.clock == nil {
+		now = time.Now()
+	}
 	if it.x != nil {
 		// Ports share this copy: the duplicate of a duplicated frame gets
 		// its own, as its timestamp differs.

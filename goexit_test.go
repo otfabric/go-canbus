@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -85,7 +86,7 @@ func TestReaderCallbackGoexit(t *testing.T) {
 			}}
 		logs := &logRecorder{}
 		b, peer, vb := bubbleBus(t, canbus.WithMetrics(m), canbus.WithLogger(slog.New(logs)))
-		s1, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(1))
+		s1, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(1), canbus.WithOverflow(canbus.DropNewest))
 		s2, _ := b.Subscribe(canbus.WithXL())
 
 		// OnFrameReceived and OnQueue (both subscriptions), then OnDrop for
@@ -149,28 +150,24 @@ func TestReaderCallbackGoexit(t *testing.T) {
 	})
 }
 
-// TestSendCallbackGoexit: a runtime.Goexit in a callback on the goroutine
-// that called Send ends that goroutine, as in the caller's own code, after
-// the frame was sent; it is logged, and the bus goes on.
+// TestSendCallbackGoexit (C10): a runtime.Goexit in a send callback ends
+// the observation goroutine's call, not the goroutine that called Send:
+// Send returns, the frame is sent, the Goexit is logged, and the next
+// observation is still delivered.
 func TestSendCallbackGoexit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m := &hookMetrics{sent: runtime.Goexit, xlSent: runtime.Goexit}
+		var after atomic.Int32
+		m := &hookMetrics{sent: runtime.Goexit, xlSent: runtime.Goexit, received: func() { after.Add(1) }}
 		logs := &logRecorder{}
 		b, peer, _ := bubbleBus(t, canbus.WithMetrics(m), canbus.WithLogger(slog.New(logs)))
 		defer b.Close()
 		out, _ := canbus.NewStandard(0x10, nil)
 		xf := canbus.XLFrame{Priority: 6, Data: []byte{1}}
-		for _, send := range []func() error{
-			func() error { return b.Send(context.Background(), &out) },
-			func() error { return b.SendXL(context.Background(), &xf) },
-		} {
-			ended := make(chan struct{})
-			go func() {
-				defer close(ended)
-				_ = send()
-				t.Error("Send returned after a Goexit in its callback")
-			}()
-			<-ended
+		if err := b.Send(context.Background(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.SendXL(context.Background(), &xf); err != nil {
+			t.Fatal(err)
 		}
 		var f canbus.Frame
 		var x canbus.XLFrame
@@ -180,7 +177,12 @@ func TestSendCallbackGoexit(t *testing.T) {
 		if xl, err := peer.ReceiveAny(context.Background(), &f, &x); err != nil || !xl || x.Priority != 6 {
 			t.Fatalf("the CAN XL frame sent: %v, %v", x, err)
 		}
+		mustSend(t, peer, 0x11)
+		synctest.Wait()
 		assertRunning(t, b)
+		if after.Load() != 1 {
+			t.Errorf("observations after the Goexits: %d", after.Load())
+		}
 		got := logs.failureValues()
 		if got["Metrics.OnFrameSent"] != "runtime.Goexit" || got["XLMetrics.OnXLFrameSent"] != "runtime.Goexit" {
 			t.Errorf("logged: %v", got)

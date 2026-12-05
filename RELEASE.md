@@ -5,6 +5,83 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.12.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.11.3
+
+### Summary
+
+No application code runs on a protocol goroutine any more, and no
+subscriber can hold up the bus. `Metrics`, `XLMetrics` and the logger of
+a `Bus` and of an `isotp.Conn` run on an observation goroutine of their
+own, behind a bounded queue that drops and counts. The bus reader never
+waits for a subscriber: the `Block` policy is deprecated and discards
+like `DropNewest`. A subscription announces the frames it lost on the
+next frame it delivers (`Frame.LostBefore`), and keeps the newest frames
+by default (`DropOldest`). `Close` of a `Bus`, an `isotp.Conn` and an
+`slcan.Conn` is bounded and counts what it stopped waiting for.
+
+This release closes GHSA-m2wv-m64m-9hc9 (a blocking `Metrics` callback,
+log handler or `Block` subscriber stalled every subscription of a bus;
+affected versions v0.1.0 to v0.11.3). Policy 1.8 review
+(otfabric/engineering `audit/reviews/policy-1.8/go-canbus.md`): it closes
+CANB-1, CANB-3, CANB-4 and CANB-5.
+
+### Security
+
+- GHSA-m2wv-m64m-9hc9: `canbus` called `Metrics` and the logger's handler (`Enabled` included) on the bus reader, and the `Block` policy made the reader wait for a full subscription. Frames from any node on the bus decide when that code runs, so a callback, handler or subscriber that waited held up every subscription of the bus (for a CANopen stack: NMT, heartbeat, SDO, PDO and EMCY at once) until the kernel queue overflowed. `isotp.Conn` called its `Metrics` and logger on its receiving goroutine, and the bus's send `Metrics` ran on that goroutine for the flow controls it sends, so a waiting callback stopped reception and the connection's own transfers. Fixed as described under Breaking; no option restores the old behaviour.
+
+### Breaking
+
+- `canbus`: `Metrics` and `XLMetrics` callbacks and the `WithLogger` handler run on the bus's observation goroutine, one at a time and in the order the bus observed the events, instead of synchronously on the reader or on the goroutine that called `Send`. Before: `OnFrameReceived` ran before the frame reached the subscriptions, and `OnFrameSent` before `Send` returned. Now: they may run after. An observation that does not fit the queue (`DefaultObservationQueueSize`, 1024; `WithObservationQueueSize`) is dropped and counted (`Stats().ObservationsDropped`, log entry `canbus: observations dropped`). With no `Metrics` and no logger there is no such goroutine.
+- `canbus`: the `Block` overflow policy is deprecated and is `DropNewest`. Before: the reader waited until the subscriber took the frame, holding up every other subscription. Now: the frame is lost for that subscription, counted and announced (`LostBefore`). Size the queue (`WithQueueSize`) for the bursts the subscriber must absorb.
+- `canbus`: the default overflow policy is `DropOldest`: a full queue discards its oldest frame and keeps the newest. Before: `DropNewest`. `WithOverflow(canbus.DropNewest)` keeps the old behaviour.
+- `canbus`: `Frame.LostBefore` and `XLFrame.LostBefore` (new fields) carry the number of frames the subscription lost just before the frame: its own queue overflow and the transport's drops since its previous frame. Code that compares whole `Frame` values received from a subscription sees the field; it is ignored when sending.
+- `canbus`: `Bus.Close` is bounded by the close timeout (`DefaultCloseTimeout`, 1 s; `WithCloseTimeout`). A transport `Receive` or `Close`, `Metrics` callback or log handler that has not returned by then is abandoned and counted in `Stats().Abandoned` until it returns; `Close` returns an error wrapping `ErrTimeout` when the transport's `Close` did not return. Before: `Close` waited without bound, and `Close` from a callback deadlocked. Now: it returns at the close timeout. `Close` delivers the observations queued before it within its bound.
+- `isotp`: `Metrics` and `Config.Logger` run on the connection's observation goroutine (`ObservationQueueSize`, 256), including the send-side callbacks. `Conn.Close` is bounded by `CloseTimeout` (1 s); `Conn.Stats` reports `ObservationsDropped` and `Abandoned`.
+- `slcan`: `Conn.Close` is bounded by `CloseTimeout` (1 s): a device whose `Read` or `Close` does not return is abandoned and counted (`Stats().Abandoned`), and `Close` returns an error wrapping `canbus.ErrTimeout`.
+- `virtual`: `Config.Clock` is called on the goroutine that sends the frame, instead of on the bus's dispatcher. A `Clock` that waits holds up only that sender, and a `runtime.Goexit` in it ends only that sender's goroutine.
+
+Migration:
+
+```go
+// A metrics exporter: unchanged; it no longer needs to be fast.
+bus, err := canbus.NewBus(t, canbus.WithMetrics(m), canbus.WithLogger(l),
+	canbus.WithCloseTimeout(2*time.Second))
+
+// A consumer that must not miss frames silently: read the gap.
+sub, _ := bus.Subscribe(canbus.WithQueueSize(4096)) // was WithOverflow(canbus.Block)
+for f := range sub.Frames() {
+	if f.LostBefore > 0 {
+		resync(f.LostBefore) // frames were lost before f
+	}
+	handle(f)
+}
+```
+
+Dependants in the otfabric organisation: go-canopen v0.11.1, canbusctl
+v0.11.2, canopenctl v0.11.1, canbus-interop and canopen-interop. None of
+them sets `WithMetrics`, `WithLogger`, `Block`, an `isotp` `Metrics` or
+`Logger`, or `virtual.Config.Clock`, so only the overflow default and
+`LostBefore` reach them; go-canopen reads its frames through `Frames()`
+and `Receive`, where `LostBefore` is set.
+
+### Added
+
+- `canbus`: `WithObservationQueueSize`, `DefaultObservationQueueSize`, `WithCloseTimeout`, `DefaultCloseTimeout`, `Frame.LostBefore`, `XLFrame.LostBefore`, `Stats.ObservationsDropped`, `Stats.Abandoned`.
+- `isotp`: `Conn.Stats`, `Stats`, `ObservationQueueSize`, `CloseTimeout`.
+- `slcan`: `CloseTimeout`.
+
+### Tests
+
+- C1: `TestC01BlockedMetricsDoNotStallSubscriptions` (every `Metrics` callback), `TestC01BlockedLogHandlerDoesNotStallSubscriptions` (`Handle` and `Enabled`), `TestC01SlowSubscriberDoesNotHoldReader` (every overflow policy) (`canbus`); `TestC01BlockedMetricsDoNotStallReception`, `TestC01BlockedLogHandlerDoesNotStallReception`, `TestC01BusSendMetricsOffReceiver` (`isotp`); `TestClockRunsOnSender`, `TestClockGoexitEndsOnlyTheSender` (`virtual`). Each fails on v0.11.3.
+- C4 and C11: `TestC04CloseFromCallback`, `TestC11CloseBoundedWithBlockedCallback`, `TestC11CloseBoundedWithStuckTransport` (`canbus`); `TestC04CloseFromMetrics`, `TestC11CloseBoundedWithBlockedMetrics`, `TestC11CloseBoundedWithStuckFlowControl` (`isotp`); `TestC11CloseBoundedWithHeldDevice` (`slcan`).
+- C8, C12 and the gap: `TestC08ObservationQueueBounded`, `TestC12NothingConfiguredNoObservationGoroutine`, `TestTransportDropsAnnounced`, `TestXLSubscriptionKeepsNewest`, `TestBlockPolicyNeverWaits`, `TestObservationOptions`; `TestBusStress` checks that every lost frame is announced; `internal/observe` at 100 %.
+- TESTING.md has the C1 to C12 matrix of otfabric/engineering `standards/concurrency.md`; OBSERVABILITY.md the new callback contract and counters.
+
+---
+
 ## v0.11.3
 
 **Date:** 2026-12-04

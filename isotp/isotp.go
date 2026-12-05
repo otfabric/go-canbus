@@ -154,7 +154,8 @@ type Config struct {
 	// for Receive (default 16).
 	QueueSize int
 
-	// Logger receives the connection's log entries (nil: none). Its
+	// Logger receives the connection's log entries (nil: none), on the
+	// connection's observation goroutine only (see [Metrics]). Its
 	// handler is guarded as the bus guards its logger
 	// ([canbus.WithLogger]): an entry whose handler panics or calls
 	// runtime.Goexit is lost and the connection goes on.
@@ -162,31 +163,48 @@ type Config struct {
 	Metrics Metrics
 }
 
+// ObservationQueueSize is the number of observations (calls into
+// [Metrics], log records) a [Conn] holds for its observation goroutine;
+// one that does not fit is dropped and counted ([Stats]).
+const ObservationQueueSize = 256
+
+// CloseTimeout bounds [Conn.Close].
+const CloseTimeout = time.Second
+
+// Stats are a connection's counters.
+type Stats struct {
+	// ObservationsDropped counts the calls into Metrics and the log
+	// records that were not made because the observation queue was full
+	// or Close ended it.
+	ObservationsDropped uint64
+	// Abandoned is the number of calls into application code (Metrics, a
+	// log handler, the bus transport's Send) that Close stopped waiting
+	// for and that have not returned yet.
+	Abandoned uint64
+}
+
 // Metrics observes an ISO-TP connection. Methods must be safe for
-// concurrent use and must not block. Embed [NopMetrics].
+// concurrent use. Embed [NopMetrics].
 //
-// Where they are called: OnMessageReceived and OnError for "receive" on
-// the goroutine of the connection that receives its frames, so a callback
-// that waits holds up reception and the flow controls of a transfer in
-// progress; OnMessageSent and OnError for "send" on the goroutine that
-// called Send, after the transfer.
+// Where they are called: every method runs on the connection's
+// observation goroutine, one at a time, in the order of the events. The
+// goroutine that receives the connection's frames and the goroutine that
+// calls Send only queue the observation ([ObservationQueueSize]; one that
+// does not fit is dropped and counted in [Conn.Stats]), so a callback
+// that waits holds up only the callbacks after it, never reception, the
+// flow controls of a transfer or a Send. With no Metrics and no Logger
+// there is no such goroutine.
 //
-// A callback on the receiving goroutine may send a message that fits a
-// single frame. It must not send a longer one (the flow control it waits
-// for is read by the goroutine the callback runs on), call Receive
-// without a deadline, or call [Conn.Close]: Close waits for that
-// goroutine. A callback that closes the connection starts it with
-// "go conn.Close()"; that Close completes once the callback has returned.
+// A callback may call any method of the connection. [Conn.Close] from a
+// callback waits for the callback itself: it returns after
+// [CloseTimeout] with the callback counted as abandoned; "go conn.Close()"
+// avoids the wait.
 //
 // A callback that does not return normally is logged at error level, with
 // the value it ended with (a panic's value, or "runtime.Goexit") and the
 // stack, to Config.Logger. A panic is stopped where the connection calls
-// the callback, and the connection goes on as if the callback had
-// returned. A runtime.Goexit cannot be stopped: on the receiving
-// goroutine the connection goes on, on a new goroutine, as if the
-// callback had returned (the same holds when the bus's Metrics end that
-// goroutine while it sends a flow control); on the goroutine that called
-// Send it ends that goroutine, as it would in the caller's own code.
+// the callback; after a runtime.Goexit the observation goroutine goes on
+// on a new goroutine. Either way the next observation is delivered.
 type Metrics interface {
 	OnMessageSent(size int, d time.Duration)
 	OnMessageReceived(size int, d time.Duration)
@@ -207,8 +225,8 @@ func (NopMetrics) OnError(string, error) {}
 
 // guardMetrics returns m with every callback guarded: one that does not
 // return normally is logged to log at error level with its stack, and the
-// caller goes on as if it had returned. The connection holds no lock where it calls its
-// metrics. [NopMetrics] is returned as it is.
+// caller goes on as if it had returned. The connection calls its metrics
+// only on its observation goroutine, holding no lock. [NopMetrics] is returned as it is.
 func guardMetrics(m Metrics, log *slog.Logger) Metrics {
 	if _, nop := m.(NopMetrics); nop {
 		return m
@@ -224,8 +242,8 @@ type guardedMetrics struct {
 // ended is deferred around a callback; returned is set after the call.
 // When the callback does not return normally it logs that: a panic is
 // recovered and the caller goes on; a runtime.Goexit cannot be stopped
-// and goes on ending the goroutine (the receiving goroutine then goes on
-// on a new one, see [Conn.run]).
+// and goes on ending the goroutine (the observation goroutine then goes
+// on on a new one).
 func (g guardedMetrics) ended(callback string, returned *bool) {
 	if *returned {
 		return

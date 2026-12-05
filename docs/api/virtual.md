@@ -21,6 +21,8 @@ The bus models frame delivery only. There is no arbitration, bit timing, acknowl
 ```go
 type Bus struct {
 
+	// Config.Clock, or nil
+
 	// sendSem is held by the one frame being queued: it orders the fault
 	// decisions with the queueing. A channel rather than a mutex, so that
 	// a Send waiting for it follows its context and Close.
@@ -132,7 +134,12 @@ type Config struct {
 	// QueueSize is the capacity of the bus's delivery queue (default
 	// 4096). Send blocks while it is full.
 	QueueSize int
-	// Clock returns the receive timestamp of frames (default time.Now).
+	// Clock returns the receive timestamp of frames. It is called on the
+	// goroutine that queues the frame (Send, SendXL, Inject…), before the
+	// frame waits for its turn, never on the bus's delivery goroutine, so a
+	// Clock that blocks or ends its goroutine affects only that call; a
+	// delayed frame's timestamp includes its delay. Without it (the
+	// default) frames are stamped with time.Now as they are delivered.
 	Clock func() time.Time
 }
 ```

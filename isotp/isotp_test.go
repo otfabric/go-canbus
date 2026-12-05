@@ -448,6 +448,10 @@ func TestMetricsAndConcurrentSend(t *testing.T) {
 		seen[len(got)] = true
 	}
 	wg.Wait()
+	// Metrics run on the observation goroutine: wait, bounded, for them.
+	for deadline := time.Now().Add(5 * time.Second); (ma.sent.Load() != 8 || mb.recv.Load() != 8) && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if len(seen) != 8 || ma.sent.Load() != 8 || mb.recv.Load() != 8 {
 		t.Fatal(seen, ma.sent.Load(), mb.recv.Load())
 	}

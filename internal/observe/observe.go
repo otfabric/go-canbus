@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+
+// Package observe keeps application code off the library's protocol
+// goroutines. Observations (calls into Metrics, log records) go through a
+// bounded queue to one goroutine of their own ([Lane]); a full queue drops
+// the observation and counts it. Calls into code the library waits for
+// (a transport) are marked ([Call]) so that a bounded Close can stop
+// waiting for them and count them as abandoned until they return.
+package observe
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Execution states of a [Call] and of a [Lane]'s goroutine.
+const (
+	idle      int32 = iota // in library code
+	inside                 // in application code
+	abandoned              // in application code, which Close stopped waiting for
+	stopped                // no further application code runs
+)
+
+// Call accounts for one goroutine of the library that calls application
+// code the library may stop waiting for. Enter before the call, Leave
+// after it; Abandon from Close.
+type Call struct {
+	state atomic.Int32
+	gauge *atomic.Int64
+}
+
+// NewCall returns a Call that counts abandonment in gauge.
+func NewCall(gauge *atomic.Int64) *Call { return &Call{gauge: gauge} }
+
+// Enter marks the goroutine as in application code. It reports false when
+// the call must not be made (Abandon or Stop came first).
+func (c *Call) Enter() bool { return c.state.CompareAndSwap(idle, inside) }
+
+// Leave marks the goroutine as back in library code. It reports false when
+// Close abandoned the call meanwhile: the abandonment is then accounted for
+// as ended, and the goroutine must make no further call.
+func (c *Call) Leave() bool {
+	if c.state.CompareAndSwap(inside, idle) {
+		return true
+	}
+	if c.state.CompareAndSwap(abandoned, stopped) {
+		c.gauge.Add(-1)
+	}
+	return false
+}
+
+// Abandon stops the goroutine from making further calls. When it is in
+// application code it counts as abandoned until it leaves, and Abandon
+// reports true.
+func (c *Call) Abandon() bool {
+	for {
+		switch s := c.state.Load(); s {
+		case idle:
+			if c.state.CompareAndSwap(idle, stopped) {
+				return false
+			}
+		case inside:
+			if c.state.CompareAndSwap(inside, abandoned) {
+				c.gauge.Add(1)
+				return true
+			}
+		default:
+			return s == abandoned
+		}
+	}
+}
+
+// Stopped reports whether Abandon was called.
+func (c *Call) Stopped() bool { return c.state.Load() >= abandoned }
+
+// testHookBeforeAbandon, when set, runs in [Run] after the deadline passed
+// and before the call is abandoned.
+var testHookBeforeAbandon func()
+
+// Run calls f on a goroutine of its own and waits for it until deadline.
+// It returns f's result and true, or, when f has not returned by then,
+// false: f is abandoned and counted in gauge until it returns. A
+// runtime.Goexit in f gives the result exited.
+func Run[T any](gauge *atomic.Int64, deadline time.Time, exited T, f func() T) (T, bool) {
+	call := NewCall(gauge)
+	call.Enter()
+	res := make(chan T, 1)
+	go func() {
+		v := exited
+		defer func() {
+			call.Leave()
+			res <- v
+		}()
+		v = f()
+	}()
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case v := <-res:
+		return v, true
+	case <-t.C:
+	}
+	if testHookBeforeAbandon != nil {
+		testHookBeforeAbandon()
+	}
+	if call.Abandon() {
+		var zero T
+		return zero, false
+	}
+	return <-res, true // f returned meanwhile
+}
+
+// Lane delivers observations of type T to application code on a goroutine
+// of its own, in the order they were pushed. Its queue holds at most a
+// fixed number; an observation that does not fit is dropped and counted.
+// An observation may carry a payload, copied into storage the lane owns
+// and reuses, so pushing allocates nothing once the queue's storage has
+// grown.
+type Lane[T any] struct {
+	deliver func(v *T, payload []byte)
+	mu      sync.Mutex
+	buf     []T
+	data    [][]byte
+	head, n int
+	closed  bool
+	running bool // the goroutine was started
+	idle    bool // the goroutine waits for work (queue empty, nothing in flight)
+	wake    chan struct{}
+	drained chan struct{} // closed by the goroutine when closed is set and it is idle
+
+	dropped atomic.Uint64
+	call    Call
+
+	cur     T      // the observation being delivered (the goroutine's)
+	payload []byte // its payload (the goroutine's)
+}
+
+// NewLane returns a lane of capacity size that calls deliver for each
+// observation; abandonment at Close is counted in gauge. The goroutine
+// starts with the first Push.
+func NewLane[T any](size int, gauge *atomic.Int64, deliver func(v *T, payload []byte)) *Lane[T] {
+	return &Lane[T]{deliver: deliver, buf: make([]T, size), data: make([][]byte, size),
+		wake: make(chan struct{}, 1), drained: make(chan struct{}), call: Call{gauge: gauge}, idle: true}
+}
+
+// Push queues v with a copy of payload. It reports false when the queue is
+// full or the lane closed: v is dropped and counted.
+func (l *Lane[T]) Push(v T, payload []byte) bool {
+	l.mu.Lock()
+	if l.closed || l.n == len(l.buf) {
+		l.mu.Unlock()
+		l.dropped.Add(1)
+		return false
+	}
+	i := (l.head + l.n) % len(l.buf)
+	l.buf[i] = v
+	l.data[i] = append(l.data[i][:0], payload...)
+	l.n++
+	start := !l.running
+	l.running = true
+	l.mu.Unlock()
+	if start {
+		go l.run()
+	}
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// Dropped returns the number of observations dropped so far.
+func (l *Lane[T]) Dropped() uint64 { return l.dropped.Load() }
+
+// pop takes the oldest observation into l.cur and l.payload. It reports
+// false when the queue is empty; then, once the lane is closed, it closes
+// drained.
+func (l *Lane[T]) pop() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.n == 0 {
+		if !l.idle {
+			l.idle = true
+			if l.closed {
+				close(l.drained)
+			}
+		}
+		return false
+	}
+	l.idle = false
+	var zero T
+	l.cur, l.buf[l.head] = l.buf[l.head], zero // nothing kept alive by the queue
+	l.payload, l.data[l.head] = l.data[l.head], l.payload[:0]
+	l.head = (l.head + 1) % len(l.buf)
+	l.n--
+	return true
+}
+
+// run is the lane's goroutine. Application code it calls may end it with
+// runtime.Goexit: a new goroutine then goes on with the next observation,
+// unless Close abandoned the lane meanwhile.
+func (l *Lane[T]) run() {
+	returned := false
+	defer func() {
+		if !returned && l.call.Leave() {
+			go l.run()
+		}
+	}()
+	l.loop()
+	returned = true
+}
+
+func (l *Lane[T]) loop() {
+	for {
+		if !l.pop() {
+			<-l.wake
+			l.mu.Lock()
+			done := l.closed && l.n == 0
+			l.mu.Unlock()
+			if done && l.call.Stopped() {
+				return
+			}
+			continue
+		}
+		if !l.call.Enter() {
+			l.dropped.Add(1) // taken from the queue after Close gave up
+			return
+		}
+		l.deliver(&l.cur, l.payload)
+		if !l.call.Leave() {
+			return
+		}
+	}
+}
+
+// Close stops accepting observations and waits until those queued have
+// been delivered or until deadline. It then stops the goroutine: the
+// observations still queued are dropped and counted, and a call still in
+// application code is abandoned (counted in the gauge until it returns).
+// Close reports whether everything was delivered. It is called once.
+func (l *Lane[T]) Close(deadline time.Time) bool {
+	l.mu.Lock()
+	l.closed = true
+	wait := l.running && (l.n > 0 || !l.idle)
+	l.mu.Unlock()
+	if wait {
+		select {
+		case l.wake <- struct{}{}:
+		default:
+		}
+		t := time.NewTimer(time.Until(deadline))
+		select {
+		case <-l.drained:
+		case <-t.C:
+		}
+		t.Stop()
+	}
+	abandonedCall := l.call.Abandon()
+	l.mu.Lock()
+	lost := l.n
+	for l.n > 0 {
+		var zero T
+		l.buf[l.head] = zero
+		l.head = (l.head + 1) % len(l.buf)
+		l.n--
+	}
+	l.mu.Unlock()
+	l.dropped.Add(uint64(lost))
+	select {
+	case l.wake <- struct{}{}: // an idle goroutine ends
+	default:
+	}
+	return lost == 0 && !abandonedCall
+}

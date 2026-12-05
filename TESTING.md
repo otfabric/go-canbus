@@ -130,13 +130,38 @@ flush on `Close`: neither is long-lived in the sense of the matrix.
 | L7 Response after the request timed out | n/a: no request and response | n/a | n/a | `TestStrayFlowControl`: stray, duplicated and late flow controls are dropped (logged at Debug, not counted) | n/a | n/a: the kernel's |
 | L8 Response after reconnect | n/a: no reconnect. The reader retries a failing `Receive` with back-off: `TestInterfaceDownAndUp`, `TestBusTransportFailures` | n/a | n/a | n/a | n/a | n/a |
 | L9 Callback calls a public method | `TestCallbackCallsBus` | n/a: no callbacks (`Config.Clock` is a time source) | n/a: no callbacks | `TestCallbackSendsReply` | n/a: no callbacks | n/a: no callbacks |
-| L10 Callback calls Close | `TestCallbackClosesBus`: `go bus.Close()` completes after the callback returned (OBSERVABILITY.md) | n/a | n/a | `TestCallbackClosesConn` | n/a | n/a |
-| L11 Slow callback | n/a: isolation is not promised; a callback that waits holds up the reader (OBSERVABILITY.md). The `Block` policy: `TestBusBlockingSubscriberLosesNothing` | n/a | n/a | n/a: as the Bus | n/a | n/a |
-| L12 Queue at capacity | `TestBusOverflowPolicies`, `TestBusXLOverflowAndEcho` (`Dropped`) | `TestQueueOverflowCountsDrops` | `TestLongGarbageAndDrops` | not tested: a message that does not fit the receive queue is dropped with a log entry, without a counter (LIMITATIONS.md) | `TestOverflowAccounting` | n/a: the kernel's queue |
+| L10 Callback calls Close | `TestCallbackClosesBus` (`go bus.Close()` completes after the callback returned), `TestC04CloseFromCallback` (a `Close` in the callback, or one the callback waits for, returns at the close timeout with the callback counted as abandoned) | n/a | n/a | `TestCallbackClosesConn`, `TestC04CloseFromMetrics` | n/a | n/a |
+| L11 Slow callback | `TestC01BlockedMetricsDoNotStallSubscriptions` (every reader and send callback), `TestC01BlockedLogHandlerDoesNotStallSubscriptions` (`Handle` and `Enabled`), `TestC01SlowSubscriberDoesNotHoldReader` (every overflow policy), `TestBlockPolicyNeverWaits` | `TestClockRunsOnSender`, `TestClockGoexitEndsOnlyTheSender` (`Config.Clock` runs on the sender) | n/a: no callbacks | `TestC01BlockedMetricsDoNotStallReception`, `TestC01BlockedLogHandlerDoesNotStallReception`, `TestC01BusSendMetricsOffReceiver` (the bus's send metrics for a flow control) | n/a: no callbacks | n/a: no callbacks |
+| L12 Queue at capacity | `TestBusOverflowPolicies`, `TestBusXLOverflowAndEcho` (`Dropped`), `TestC01SlowSubscriberDoesNotHoldReader` and `TestTransportDropsAnnounced` (`LostBefore`), `TestBusStress` (every loss accounted in-band), `TestC08ObservationQueueBounded` (the observation queue) | `TestQueueOverflowCountsDrops` | `TestLongGarbageAndDrops` | not tested: a message that does not fit the receive queue is dropped with a log entry, without a counter (LIMITATIONS.md) | `TestOverflowAccounting` | n/a: the kernel's queue |
 | L13 Concurrent sessions | `TestBusFanOutAndFilters`, `TestBusStress` | `TestLoopbackRules` | n/a: one stream | `TestExtendedAddressFiltering`, `TestMetricsAndConcurrentSend` | `TestKernelFilterSemantics` | `TestKernelVersusUserspace` |
 | L14 Failure during construction | `TestNewBusFailure` (no goroutine, the transport not closed), `TestBusTransportFailures` | n/a: `New` cannot fail; `Open` on a closed bus: `TestCloseTwice` | `TestConstructionFailure` (the stream closed once, no descriptor left by `Open`), `TestBadConfig` | `TestConfigValidation` (nothing is acquired before the configuration is valid) | `TestOpenErrors` | `TestKernelISOTPErrors`, `TestDialISOTPConfigBounds` |
 | L15 `Shutdown(ctx)` | n/a: no graceful shutdown | n/a | n/a | n/a | n/a | n/a |
 | L16 Close racing reconnect | n/a: no reconnect | n/a | n/a | n/a | n/a | n/a |
+
+## Callback isolation matrix
+
+The rows C1 to C12 of otfabric/engineering `standards/concurrency.md`.
+Application code a protocol goroutine could run: `Metrics`, `XLMetrics`
+and the log handler of a `canbus.Bus` and an `isotp.Conn`, an application
+`Transport`, and `virtual.Config.Clock`. The bus reader and the ISO-TP
+receiving goroutine run none of it except the transport; `Metrics` and
+the logger run on an observation goroutine per bus or connection
+(`internal/observe`): a bounded queue that drops and counts.
+
+| Row | Tests, or why the row does not apply |
+|---|---|
+| C1 A callback blocks | `TestC01BlockedMetricsDoNotStallSubscriptions`, `TestC01BlockedLogHandlerDoesNotStallSubscriptions`, `TestC01SlowSubscriberDoesNotHoldReader` (`canbus`); `TestC01BlockedMetricsDoNotStallReception`, `TestC01BlockedLogHandlerDoesNotStallReception`, `TestC01BusSendMetricsOffReceiver` (`isotp`); `TestClockRunsOnSender` (`virtual`) |
+| C2 A callback re-enters the API | `TestCallbackCallsBus` (`canbus`), `TestCallbackSendsReply` (`isotp`) |
+| C3 A callback calls another API | `TestCallbackCallsBus` (subscriptions, `Stats`, `Send` from a callback); no library lock is held while a callback runs |
+| C4 A callback calls `Close` | `TestC04CloseFromCallback`, `TestCallbackClosesBus` (`canbus`); `TestC04CloseFromMetrics`, `TestCallbackClosesConn` (`isotp`) |
+| C5 Every execution reservation is occupied | `TestC08ObservationQueueBounded`: with the observation goroutine held by a callback, new observations are dropped and counted at once while frames keep reaching the subscriptions |
+| C6 Timeouts repeat under sustained load | `TestC08ObservationQueueBounded` (the queue does not grow), `TestBusStress`; one observation goroutine per bus or connection, never more |
+| C7 A result arrives late | n/a for `canbus`: no request and response. `isotp`: `TestStrayFlowControl` (late flow controls are dropped and authorize nothing) |
+| C8 An observer blocks during a state change | `TestC01BlockedMetricsDoNotStallSubscriptions` (`OnStateChange` for a peer's bus-off: `State` is committed and frames go on); events are delivered in order or dropped and counted (`TestC08ObservationQueueBounded`) |
+| C9 A store commits and fails | n/a: the library keeps no store |
+| C10 A callback panics or calls `runtime.Goexit` | the tests below, and `TestLaneGoexit` (`internal/observe`) |
+| C11 Shutdown while a callback is abandoned | `TestC11CloseBoundedWithBlockedCallback`, `TestC11CloseBoundedWithStuckTransport` (`canbus`), `TestC11CloseBoundedWithBlockedMetrics`, `TestC11CloseBoundedWithStuckFlowControl` (`isotp`), `TestC11CloseBoundedWithHeldDevice` (`slcan`), `TestLaneFullAndAbandon`, `TestRun` (`internal/observe`): `Close` returns at its bound, `Stats().Abandoned` counts the call until it returns, then no goroutine remains |
+| C12 No callback is configured | `TestC12NothingConfiguredNoObservationGoroutine` (no observation goroutine, nothing queued), `TestReaderAllocations` |
 
 Callbacks that do not return normally are covered by
 `TestCallbackFailureLogged` in `canbus` and `isotp` (panics), and, for
