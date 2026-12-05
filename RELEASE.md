@@ -5,6 +5,103 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.13.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.12.0
+
+### Summary
+
+`Close` accounts for everything it stops waiting for, application code
+the bus reader runs can no longer stop it silently or end the process,
+and loss accounting and reassembly are exact: under `DropOldest` the
+receive methods announce discarded frames on the frame that follows them,
+and an `isotp.Conn` ends a reception when frames of it were lost instead
+of reassembling across the gap. Each `Abandoned` gauge has a cumulative `AbandonedTotal` beside
+it. The methods of the error an application `Transport`'s `Receive`
+returns now run inside the reader's record of transport calls: a
+`runtime.Goexit` there is a failed receive after which the reader goes
+on, and `Close` counts a call there that does not return. A panic in the
+transport's `Receive`, `ReceiveAny` or `Drops`, or in its error's
+methods, is recovered: the bus ends with an error instead of the
+process. `slcan.Conn.Close` is bounded also when the device's
+`SetWriteDeadline` does not return, and `isotp.Conn.Close` no longer
+leaves its receiving goroutine in `FlowControlDelay`. `WithCloseTimeout`
+accepts at most `MaxCloseTimeout` (1 minute).
+
+Loss accounting: a subscription under `DropOldest` discards the head of
+its queue, so the loss precedes the frame then at the head. In v0.12.0 it
+was added to the frame being queued (the tail) instead: the frame after
+the gap reported no loss, and a later frame reported it. `Receive`,
+`ReceiveAny` and `ReceiveXL` now add it to the frame that follows the
+gap. Reassembly: `isotp.Conn` ignored `LostBefore`; when a multiple of 16
+consecutive frames was lost, the sequence numbers after the gap matched
+again and `Receive` could return a message of the announced length with
+wrong content.
+
+These are the findings of the independent review of v0.12.0 under
+otfabric/engineering ADR-0021 Decision 6; the repository's policy pin is
+unchanged.
+
+### Breaking
+
+- `canbus`: a panic in an application `Transport`'s `Receive`, `ReceiveAny` or `Drops`, or in a method of the error `Receive` returned, is recovered on the reader. Before: the process ended. Now: the bus counts a failed receive (`Stats().RxFailure`, `OnError` for `receive`, a log entry) and ends: `Done` is closed, and `Err` and every subscription report an error naming the panic. Who notices: an application with its own `Transport` that panics there.
+- `canbus`: the methods of the error a `Transport`'s `Receive` returns (`Is`, `Unwrap`, called by `errors.Is` for `ErrClosed` and `ErrInterfaceDown`) run inside the reader's record of transport calls. Before: a `runtime.Goexit` in one stopped the reader for good, with `Done` closed, `Err` nil and the subscriptions left open, and `Close` returned at its bound without counting a call there that did not return. Now: a `runtime.Goexit` there is a failed receive and the reader goes on on a new goroutine, as for one in `Receive`; `Close` counts the call as abandoned. Who notices: an application with its own `Transport` whose error type has such methods.
+- `canbus`: `WithCloseTimeout` refuses a timeout above `MaxCloseTimeout` (1 minute) with `ErrInvalidOption`. Before: any positive duration was accepted. Who notices: code that passes more than a minute (none in the organisation).
+- `slcan`: `Conn.Close` calls the device's `SetWriteDeadline` for the closing "C" on the goroutine that writes it, within the closing "C"'s 100 ms. Before: `Close` called it on its own goroutine before any bound, so a `SetWriteDeadline` that did not return held `Close` without bound. Now: `Close` returns, and the call is counted in `Stats().Abandoned` until it returns and in `Stats().AbandonedTotal`. Who notices: an application whose device's `SetWriteDeadline` blocks.
+- `canbus`: under `DropOldest`, `Subscription.Receive`, `ReceiveAny` and `ReceiveXL` announce the frames the full queue discarded on the frame that follows them. Before: on the frame queued when they were discarded, so the frame right after the gap reported `LostBefore` 0 and a later one the loss. The total announced is unchanged. A frame read from `Frames()` carries them as before, on the next frame queued after them (a channel cannot change a queued frame); use the receive methods, or `DropNewest`, whose losses always precede the next frame queued, where the position matters. Who notices: a consumer under `DropOldest` that acts on the position of `LostBefore` (sequence or toggle checks, resynchronisation) and reads with the receive methods.
+- `isotp`: a reception ends with an error wrapping `ErrSequence` when the frame received carries `LostBefore` (frames of `RxID` lost before it, in the connection's queue or in the transport), and the connection's subscription keeps its oldest frames when full (`DropNewest`) so that the loss is announced on the frame that follows it. Before: `LostBefore` was ignored, and after a multiple of 16 lost consecutive frames `Receive` returned a message of the announced length with wrong content as a success; the subscription discarded its oldest frames (`DropOldest`, the default since v0.12.0). A transport's drop count does not say which identifiers it lost, so a reception also ends when the transport lost frames of other identifiers meanwhile. Who notices: an application that receives segmented messages over a transport or queue that loses frames; canbusctl and canbus-interop use `isotp`.
+- `isotp`: `Conn.Close` ends the receiving goroutine's `FlowControlDelay`, and no flow control is sent after `Close`. Before: the goroutine slept through each delay (up to 1 s, before each of `SendFlowWait` WAIT flow controls and the CTS) while `Close` returned at `CloseTimeout` without counting it, and it sent its flow controls after `Close`. Now: `Close` returns as soon as the goroutine has ended. Who notices: an application that sets `FlowControlDelay` (canbusctl, canbus-interop) and closes a connection during a transfer; such a `Close` now returns at once.
+
+Migration:
+
+```go
+// Abandoned is a gauge: it falls back to 0 once the abandoned call
+// returns. Alert on the total instead.
+st := bus.Stats()
+if st.AbandonedTotal > lastAbandonedTotal {
+	log.Warn("close abandoned application code", "count", st.AbandonedTotal-lastAbandonedTotal)
+}
+
+// A Transport that may panic ends the bus, not the process: watch Done.
+<-bus.Done()
+if err := bus.Err(); err != nil && !errors.Is(err, canbus.ErrClosed) {
+	// recreate the transport and the bus
+}
+
+// A close timeout above a minute: use canbus.MaxCloseTimeout or less.
+bus, err := canbus.NewBus(t, canbus.WithCloseTimeout(canbus.MaxCloseTimeout))
+```
+
+Dependants in the otfabric organisation (go.mod search), with the
+go-canbus version each requires: go-canopen (v0.12.0), canopenctl
+(v0.12.0), canopen-interop (v0.12.0), canbusctl (v0.11.2) and
+canbus-interop (v0.11.1). None of them sets `WithCloseTimeout`, reads
+`Stats().Abandoned` of a bus, an `isotp.Conn` or an `slcan.Conn`, or has
+its own `Transport` (they use `socketcan`, `slcan` and `virtual`). What
+reaches them: canbusctl and canbus-interop use `isotp` (a reception now
+ends on an announced loss, and with `FlowControlDelay` a `Close` during a
+transfer returns sooner); go-canopen reads `LostBefore` mostly through
+`Frames()`, whose frames are unchanged, and through `Receive`, where a
+`DropOldest` loss now moves to the frame after the gap.
+
+### Added
+
+- `canbus`: `Stats.AbandonedTotal`, `MaxCloseTimeout`.
+- `isotp`: `Stats.AbandonedTotal`.
+
+### Tests
+
+Each fails on v0.12.0 (with an inert `AbandonedTotal` field added where the test reads it) and passes now:
+
+- C10: `TestC10TransportErrorGoexitRestartsReader`, `TestC10TransportPanicEndsBus` (`Receive`, the receive error's `Is`, and a call `Close` abandoned) (`canbus`).
+- C11: `TestC11CloseCountsReaderInTransportError`, `TestC11AbandonedTotalKeptAfterReturn` (`canbus`); `TestC11CloseEndsFlowControlDelay`, `TestC11AbandonedTotalKeptAfterReturn` (`isotp`); `TestC11CloseBoundedWithBlockedWriteDeadline`, `TestCloseWaitsForWriteDeadline`, `TestC11CloseCountsReaderInReadError`, `TestC11AbandonedTotalKeptAfterReturn` (`slcan`).
+- Loss accounting and reassembly: `TestDropOldestAnnouncesLossOnTheNextFrame` (`canbus`, CAN and `WithXL`), `TestReassemblyEndsOnAnnouncedLoss` (`isotp`: the gap in the middle of a message, and the last consecutive frame directly after the gap). `TestFramesAnnouncesLossOnTheNextFrameQueued` guards the `Frames()` behaviour (it passes on v0.12.0 too), `TestEvictEmpty` the queue's bookkeeping.
+- C12 for `isotp`: `TestC12NothingConfiguredNoObservationGoroutine` (a guard; it passes on v0.12.0 too). `TestObservationOptions` covers `MaxCloseTimeout`; `TestCall` and `TestRun` the cumulative total of `internal/observe`.
+- TESTING.md's C1 to C12 matrix has the `slcan` cells and the cells above.
+
+---
+
 ## v0.12.0
 
 **Date:** 2026-12-05
@@ -12,15 +109,19 @@ that version as the release notes. Add the section, headed exactly
 
 ### Summary
 
-No application code runs on a protocol goroutine any more, and no
-subscriber can hold up the bus. `Metrics`, `XLMetrics` and the logger of
+No `Metrics`, logger or subscriber code runs on a protocol goroutine any
+more, and no subscriber can hold up the bus; the bus reader still runs its
+transport's code (its `Receive` and `Drops`, and the methods of the error
+`Receive` returns). `Metrics`, `XLMetrics` and the logger of
 a `Bus` and of an `isotp.Conn` run on an observation goroutine of their
 own, behind a bounded queue that drops and counts. The bus reader never
 waits for a subscriber: the `Block` policy is deprecated and discards
 like `DropNewest`. A subscription announces the frames it lost on the
 next frame it delivers (`Frame.LostBefore`), and keeps the newest frames
 by default (`DropOldest`). `Close` of a `Bus`, an `isotp.Conn` and an
-`slcan.Conn` is bounded and counts what it stopped waiting for.
+`slcan.Conn` is bounded and counts what it stopped waiting for (for
+`slcan.Conn`, except the device's `SetWriteDeadline` for the closing "C":
+bounded from v0.13.0).
 
 Policy 1.8 review
 (otfabric/engineering `audit/reviews/policy-1.8/go-canbus.md`): it closes
@@ -33,8 +134,8 @@ CANB-1, CANB-3, CANB-4 and CANB-5.
 - `canbus`: the default overflow policy is `DropOldest`: a full queue discards its oldest frame and keeps the newest. Before: `DropNewest`. `WithOverflow(canbus.DropNewest)` keeps the old behaviour.
 - `canbus`: `Frame.LostBefore` and `XLFrame.LostBefore` (new fields) carry the number of frames the subscription lost just before the frame: its own queue overflow and the transport's drops since its previous frame. Code that compares whole `Frame` values received from a subscription sees the field; it is ignored when sending.
 - `canbus`: `Bus.Close` is bounded by the close timeout (`DefaultCloseTimeout`, 1 s; `WithCloseTimeout`). A transport `Receive` or `Close`, `Metrics` callback or log handler that has not returned by then is abandoned and counted in `Stats().Abandoned` until it returns; `Close` returns an error wrapping `ErrTimeout` when the transport's `Close` did not return. Before: `Close` waited without bound, and `Close` from a callback deadlocked. Now: it returns at the close timeout. `Close` delivers the observations queued before it within its bound.
-- `isotp`: `Metrics` and `Config.Logger` run on the connection's observation goroutine (`ObservationQueueSize`, 256), including the send-side callbacks. `Conn.Close` is bounded by `CloseTimeout` (1 s); `Conn.Stats` reports `ObservationsDropped` and `Abandoned`.
-- `slcan`: `Conn.Close` is bounded by `CloseTimeout` (1 s): a device whose `Read` or `Close` does not return is abandoned and counted (`Stats().Abandoned`), and `Close` returns an error wrapping `canbus.ErrTimeout`.
+- `isotp`: `Metrics` and `Config.Logger` run on the connection's observation goroutine (`ObservationQueueSize`, 256), including the send-side callbacks. Before: the receive-side callbacks ran on the connection's receiving goroutine, so one that waited held up reception and the flow controls of a transfer, and the send-side callbacks ran on the goroutine that called `Send`. `Conn.Close` is bounded by `CloseTimeout` (1 s); before, it waited for the receiving goroutine without bound, also when that goroutine waited in the bus transport's `Send` of a flow control. `Conn.Stats` reports `ObservationsDropped` and `Abandoned`. Who notices: an application that sets `isotp` `Metrics` or a `Logger` (none in the organisation), or whose bus transport's `Send` does not return during `Close`.
+- `slcan`: `Conn.Close` is bounded by `CloseTimeout` (1 s): a device whose `Read` or `Close` does not return is abandoned and counted (`Stats().Abandoned`), and `Close` returns an error wrapping `canbus.ErrTimeout`. Before: `Close` waited for the reader's `Read` and for the device's `Close` without bound. Who notices: an application whose device ignores `Close` (an adapter that stopped answering, a stream wrapper whose `Read` does not end); canbusctl and canopenctl open slcan devices.
 - `virtual`: `Config.Clock` is called on the goroutine that sends the frame, instead of on the bus's dispatcher. A `Clock` that waits holds up only that sender, and a `runtime.Goexit` in it ends only that sender's goroutine.
 
 Migration:
@@ -54,8 +155,9 @@ for f := range sub.Frames() {
 }
 ```
 
-Dependants in the otfabric organisation: go-canopen v0.11.1, canbusctl
-v0.11.2, canopenctl v0.11.1, canbus-interop and canopen-interop. None of
+Dependants in the otfabric organisation, with the go-canbus version each
+then required: go-canopen (v0.11.1), canbusctl (v0.11.2), canopenctl
+(v0.11.1), canbus-interop and canopen-interop. None of
 them sets `WithMetrics`, `WithLogger`, `Block`, an `isotp` `Metrics` or
 `Logger`, or `virtual.Config.Clock`, so only the overflow default and
 `LostBefore` reach them; go-canopen reads its frames through `Frames()`

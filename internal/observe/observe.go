@@ -22,16 +22,45 @@ const (
 	stopped                // no further application code runs
 )
 
+// Abandonment counts the calls into application code that a bounded Close
+// stopped waiting for: a gauge of those that have not returned yet and a
+// cumulative total of every one ever abandoned.
+type Abandonment struct {
+	now   atomic.Int64  // abandoned and not returned yet
+	total atomic.Uint64 // abandoned, ever
+}
+
+// begin counts a call that was just abandoned. The total is raised first,
+// so a reader that loads Now before Total never sees Now above Total.
+func (a *Abandonment) begin() {
+	a.total.Add(1)
+	a.now.Add(1)
+}
+
+// end counts an abandoned call that returned.
+func (a *Abandonment) end() { a.now.Add(-1) }
+
+// Now returns the number of abandoned calls that have not returned yet.
+func (a *Abandonment) Now() uint64 {
+	if n := a.now.Load(); n > 0 { // an end may briefly precede its begin
+		return uint64(n)
+	}
+	return 0
+}
+
+// Total returns the number of calls abandoned so far; it never decreases.
+func (a *Abandonment) Total() uint64 { return a.total.Load() }
+
 // Call accounts for one goroutine of the library that calls application
 // code the library may stop waiting for. Enter before the call, Leave
 // after it; Abandon from Close.
 type Call struct {
 	state atomic.Int32
-	gauge *atomic.Int64
+	count *Abandonment
 }
 
-// NewCall returns a Call that counts abandonment in gauge.
-func NewCall(gauge *atomic.Int64) *Call { return &Call{gauge: gauge} }
+// NewCall returns a Call that counts abandonment in a.
+func NewCall(a *Abandonment) *Call { return &Call{count: a} }
 
 // Enter marks the goroutine as in application code. It reports false when
 // the call must not be made (Abandon or Stop came first).
@@ -45,7 +74,7 @@ func (c *Call) Leave() bool {
 		return true
 	}
 	if c.state.CompareAndSwap(abandoned, stopped) {
-		c.gauge.Add(-1)
+		c.count.end()
 	}
 	return false
 }
@@ -62,7 +91,7 @@ func (c *Call) Abandon() bool {
 			}
 		case inside:
 			if c.state.CompareAndSwap(inside, abandoned) {
-				c.gauge.Add(1)
+				c.count.begin()
 				return true
 			}
 		default:
@@ -80,10 +109,10 @@ var testHookBeforeAbandon func()
 
 // Run calls f on a goroutine of its own and waits for it until deadline.
 // It returns f's result and true, or, when f has not returned by then,
-// false: f is abandoned and counted in gauge until it returns. A
-// runtime.Goexit in f gives the result exited.
-func Run[T any](gauge *atomic.Int64, deadline time.Time, exited T, f func() T) (T, bool) {
-	call := NewCall(gauge)
+// false: f is abandoned and counted in a. A runtime.Goexit in f gives the
+// result exited.
+func Run[T any](a *Abandonment, deadline time.Time, exited T, f func() T) (T, bool) {
+	call := NewCall(a)
 	call.Enter()
 	res := make(chan T, 1)
 	go func() {
@@ -137,11 +166,11 @@ type Lane[T any] struct {
 }
 
 // NewLane returns a lane of capacity size that calls deliver for each
-// observation; abandonment at Close is counted in gauge. The goroutine
-// starts with the first Push.
-func NewLane[T any](size int, gauge *atomic.Int64, deliver func(v *T, payload []byte)) *Lane[T] {
+// observation; abandonment at Close is counted in a. The goroutine starts
+// with the first Push.
+func NewLane[T any](size int, a *Abandonment, deliver func(v *T, payload []byte)) *Lane[T] {
 	return &Lane[T]{deliver: deliver, buf: make([]T, size), data: make([][]byte, size),
-		wake: make(chan struct{}, 1), drained: make(chan struct{}), call: Call{gauge: gauge}, idle: true}
+		wake: make(chan struct{}, 1), drained: make(chan struct{}), call: Call{count: a}, idle: true}
 }
 
 // Push queues v with a copy of payload. It reports false when the queue is
@@ -237,7 +266,8 @@ func (l *Lane[T]) loop() {
 // Close stops accepting observations and waits until those queued have
 // been delivered or until deadline. It then stops the goroutine: the
 // observations still queued are dropped and counted, and a call still in
-// application code is abandoned (counted in the gauge until it returns).
+// application code is abandoned (in the gauge until it returns, and in the
+// total).
 // Close reports whether everything was delivered. It is called once.
 func (l *Lane[T]) Close(deadline time.Time) bool {
 	l.mu.Lock()

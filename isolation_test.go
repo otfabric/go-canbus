@@ -371,11 +371,17 @@ func TestC08ObservationQueueBounded(t *testing.T) {
 // TestObservationOptions: the option values are checked.
 func TestObservationOptions(t *testing.T) {
 	p := mustPort(t)
-	for _, o := range []canbus.Option{canbus.WithObservationQueueSize(0), canbus.WithCloseTimeout(0)} {
+	for _, o := range []canbus.Option{canbus.WithObservationQueueSize(0), canbus.WithCloseTimeout(0),
+		canbus.WithCloseTimeout(canbus.MaxCloseTimeout + time.Nanosecond)} {
 		if _, err := canbus.NewBus(p, o); !errors.Is(err, canbus.ErrInvalidOption) {
 			t.Errorf("NewBus: %v", err)
 		}
 	}
+	b, err := canbus.NewBus(p, canbus.WithCloseTimeout(canbus.MaxCloseTimeout))
+	if err != nil {
+		t.Fatalf("NewBus with the largest close timeout: %v", err)
+	}
+	_ = b.Close()
 }
 
 // TestC11CloseBoundedWithBlockedCallback (C11): Close while a Metrics
