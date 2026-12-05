@@ -14,6 +14,14 @@ Adapters that report their status send "e" records (bus errors, such as "e1a" fo
 
 A peer that stops reading cannot hold up a Conn: when the byte stream has write deadlines (SetWriteDeadline, as a net.Conn or a pollable \*os.File has), Send ends at its context's deadline or cancellation; on any stream, Close gives the closing "C" at most 100 ms and then closes the stream, which ends a blocked write. On a stream without write deadlines a write blocked on such a peer ends only when Close closes the stream.
 
+## Constants
+
+```go
+const CloseTimeout = time.Second
+```
+
+CloseTimeout bounds [Conn.Close](#func-conn-close): how long it waits for the reader's Read of the device and for the device's Close.
+
 ## Variables
 
 ```go
@@ -124,6 +132,8 @@ type Conn struct {
 	// polled: rw's reads time out, so Close waits for the reader before
 	// closing it (a serial port must not be closed during a read).
 
+	// the reader's calls of rw.Read
+
 }
 ```
 
@@ -159,7 +169,7 @@ Capabilities describes slcan: CAN FD (with adapters that support it) and error f
 func (c *Conn) Close() error
 ```
 
-Close sends "C" (unless NoCommands) and closes the device. It does not wait on the peer: the "C" is skipped while a Send is writing and given at most 100 ms otherwise; the device is closed regardless, which ends a write still blocked. Once the device is gone, errors of closing it are not reported. Blocked Send and Receive calls return [canbus.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canbus#ErrClosed). Close is safe to call more than once and from multiple goroutines; a call made while another one runs waits for it.
+Close sends "C" (unless NoCommands) and closes the device. It does not wait on the peer: the "C" is skipped while a Send is writing and given at most 100 ms otherwise; the device is closed regardless, which ends a write still blocked. Once the device is gone, errors of closing it are not reported. Close waits for the reader's Read of the device and for the device's Close at most CloseTimeout after it started: one still running then is abandoned and counted ([canbus.Stats](https://pkg.go.dev/github.com/otfabric/go-canbus#Stats).Abandoned) until it returns, and Close then returns an error wrapping [canbus.ErrTimeout](https://pkg.go.dev/github.com/otfabric/go-canbus#ErrTimeout) if the device's Close did not return. Blocked Send and Receive calls return [canbus.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canbus#ErrClosed). Close is safe to call more than once and from multiple goroutines; a call made while another one runs waits for it (within the same bound).
 
 #### func (Conn) Drops
 

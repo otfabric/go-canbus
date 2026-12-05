@@ -381,49 +381,61 @@ func TestCallbackCallsBus(t *testing.T) {
 	})
 }
 
-// TestCallbackClosesBus (L10): a Metrics callback on the reader goroutine
-// closes the bus with "go bus.Close()", as the documentation says. That
-// Close completes after the callback has returned, not before, and the bus
-// is then closed like any other.
+// TestCallbackClosesBus (L10, C4): a Metrics callback closes the bus with
+// "go bus.Close()" and keeps running. The reader runs no callback, so the
+// frame reaches the subscription and the reader ends; Close returns at the
+// close timeout with the callback counted as abandoned, and no callback
+// starts after it. When the callback returns, the abandonment is over.
 func TestCallbackClosesBus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m := &hookMetrics{}
-		b, peer, _ := bubbleBus(t, canbus.WithMetrics(m))
-		s, _ := b.Subscribe()
+		var b *canbus.Bus
 		closed := make(chan error, 1)
 		release := make(chan struct{})
+		var calls atomic.Int32
+		m := &hookMetrics{}
 		m.received = func() {
+			if calls.Add(1) > 1 {
+				return
+			}
 			go func() { closed <- b.Close() }()
 			<-release // the callback is still running
 		}
-		mustSend(t, peer, 0x42)
-		synctest.Wait() // the callback waits; Close waits for the reader
-		select {
-		case err := <-closed:
-			t.Fatalf("Close returned while the callback ran: %v", err)
-		case <-b.Done():
-			t.Fatal("the reader ended while its callback ran")
-		default:
+		m.state = func(_, to canbus.State) {
+			if to == canbus.StateClosed {
+				t.Error("a callback ran after Close gave up on the observation goroutine")
+			}
 		}
-		close(release)
+		b, peer, _ := bubbleBus(t, canbus.WithMetrics(m), canbus.WithCloseTimeout(time.Second))
+		s, _ := b.Subscribe()
+		start := time.Now()
+		mustSend(t, peer, 0x42)
+		if f, err := s.Receive(context.Background()); err != nil || f.ID != 0x42 {
+			t.Fatalf("the frame of the callback: %v, %v", f, err)
+		}
 		if err := <-closed; err != nil {
 			t.Fatalf("Close started by the callback: %v", err)
+		}
+		if d := time.Since(start); d != time.Second {
+			t.Errorf("Close took %v, want the close timeout", d)
 		}
 		select {
 		case <-b.Done():
 		default:
 			t.Fatal("Done is not closed after Close returned")
 		}
+		if st := b.Stats(); st.Abandoned != 1 || st.ObservationsDropped == 0 {
+			t.Errorf("after Close: %+v, want 1 abandoned and the state change dropped", st)
+		}
 		if !errors.Is(b.Err(), canbus.ErrClosed) || b.State() != canbus.StateClosed {
 			t.Errorf("after Close: %v, %v", b.Err(), b.State())
 		}
-		// The frame of the callback was read before the close: it is still
-		// in the subscription's queue, followed by ErrClosed.
-		if f, err := s.Receive(context.Background()); err != nil || f.ID != 0x42 {
-			t.Errorf("the frame of the callback: %v, %v", f, err)
-		}
 		if _, err := s.Receive(context.Background()); !errors.Is(err, canbus.ErrClosed) {
 			t.Errorf("Receive after Close: %v", err)
+		}
+		close(release)
+		synctest.Wait()
+		if n := b.Stats().Abandoned; n != 0 {
+			t.Errorf("%d abandoned after the callback returned", n)
 		}
 	})
 }
@@ -490,7 +502,7 @@ func TestCallbackFailureLogged(t *testing.T) {
 			state: func(_, _ canbus.State) { fail() }, failure: func(string) { fail() }}
 		logs := &logRecorder{}
 		b, peer, vb := bubbleBus(t, canbus.WithMetrics(m), canbus.WithLogger(slog.New(logs)))
-		s, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(1))
+		s, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(1), canbus.WithOverflow(canbus.DropNewest))
 
 		// Received: OnFrameReceived and OnQueue, then OnDrop for the
 		// second frame (the queue holds one).

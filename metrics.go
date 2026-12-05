@@ -60,37 +60,37 @@ func (s State) String() string {
 // Metrics is an optional callback interface for observing a [Bus]. A nil
 // Metrics disables collection.
 //
-// The methods are called synchronously, possibly from several goroutines
-// at once; implementations must be safe for concurrent use and must not
-// block. Frames passed to them must not be retained or modified. Embed
-// [NopMetrics] to implement only some callbacks and to stay compatible
-// when methods are added.
+// Where they are called: every callback runs on the bus's observation
+// goroutine, one at a time, in the order the bus observed the events
+// (frames received and sent, drops, errors, state changes). The bus
+// reader and the goroutines that call Send only queue an owned copy of
+// what they observed; they never wait for a callback. The queue holds
+// [DefaultObservationQueueSize] observations unless
+// [WithObservationQueueSize] sets another size; an observation that does
+// not fit is dropped and counted ([Stats].ObservationsDropped, and a log
+// entry once the goroutine catches up). So a callback that waits holds up
+// only the callbacks after it, never a subscription or a Send. With no
+// Metrics and no logger configured there is no such goroutine and nothing
+// is queued. The frame passed to a callback is the bus's copy, valid
+// during the call: do not retain or modify it. Embed [NopMetrics] to
+// implement only some callbacks and to stay compatible when methods are
+// added.
 //
-// Where they are called: OnFrameReceived, OnXLFrameReceived, OnDrop,
-// OnQueue, OnError for "receive" and the OnStateChange that follows a
-// received frame or a receive error on the reader goroutine of the bus,
-// in the order of the frames, so a callback that waits holds up every
-// subscription; OnFrameSent, OnXLFrameSent and OnError for "send" on the
-// goroutine that called Send; the OnStateChange of [NewBus] and of
-// [Bus.Close] on the goroutine of that call.
-//
-// A callback may call the other methods of the bus and of its
-// subscriptions (Stats, State, Subscribe, Send, a subscription's Close).
-// It must not call [Bus.Close]: Close waits for the reader goroutine,
-// which waits for the callback. A callback that closes the bus starts it
-// with "go bus.Close()"; that Close completes once the callback has
-// returned.
+// A callback may call any method of the bus and of its subscriptions.
+// [Bus.Close] from a callback waits for the observation goroutine, that
+// is for the callback itself: it returns after the close timeout
+// ([WithCloseTimeout]) and counts the callback as abandoned
+// ([Stats].Abandoned) until it returns; starting it with "go bus.Close()"
+// avoids the wait. Close delivers the observations queued before it
+// within its bound; those it cannot deliver are dropped and counted, and
+// no callback is started after it returns.
 //
 // A callback that does not return normally is logged at error level, with
 // the value it ended with (a panic's value, or "runtime.Goexit") and the
 // stack, to the logger of the bus ([WithLogger]). A panic is stopped where
-// the bus calls the callback, and the bus goes on as if the callback had
-// returned. A runtime.Goexit cannot be stopped: on the reader goroutine
-// the bus goes on, on a new reader goroutine, as if the callback had
-// returned (the frame is delivered, no subscription ends, [Bus.Err] stays
-// nil); on the goroutine that called Send it ends that goroutine, as it
-// would in the caller's own code, after the frame was handed to the
-// transport.
+// the bus calls the callback; after a runtime.Goexit the observation
+// goroutine goes on on a new goroutine. Either way the next observation
+// is delivered, and the bus itself is not affected.
 type Metrics interface {
 	// OnFrameSent is called after a frame was handed to the transport.
 	OnFrameSent(iface string, f *Frame)
@@ -110,8 +110,8 @@ type Metrics interface {
 
 // guardMetrics returns m with every callback guarded: one that does not
 // return normally is logged to log at error level with its stack, and the
-// caller goes on as if it had returned. The bus holds no lock where it calls its metrics, so the
-// entry is written where the callback ended. [NopMetrics] is returned as it
+// caller goes on as if it had returned. The bus calls its metrics only on
+// its observation goroutine, holding no lock. [NopMetrics] is returned as it
 // is. The result is an [XLMetrics] when m is one.
 func guardMetrics(m Metrics, log *slog.Logger) Metrics {
 	if _, nop := m.(NopMetrics); nop {
@@ -135,8 +135,8 @@ const goexit = "runtime.Goexit"
 // ended is deferred around a callback; returned is set after the call.
 // When the callback does not return normally it logs that: a panic is
 // recovered and the caller goes on; a runtime.Goexit cannot be stopped
-// and goes on ending the goroutine (the bus reader then goes on on a new
-// one, see [Bus.run]).
+// and goes on ending the goroutine (the observation goroutine then goes
+// on on a new one, see internal/observe).
 func (g guardedMetrics) ended(callback string, returned *bool) {
 	if *returned {
 		return

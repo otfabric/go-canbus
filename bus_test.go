@@ -109,8 +109,9 @@ func TestBusSendValidates(t *testing.T) {
 func TestBusOverflowPolicies(t *testing.T) {
 	ctx := ctxT(t)
 	_, a, b := newPair(t)
-	newest, _ := b.Subscribe(canbus.WithQueueSize(2))
+	newest, _ := b.Subscribe(canbus.WithQueueSize(2), canbus.WithOverflow(canbus.DropNewest))
 	oldest, _ := b.Subscribe(canbus.WithQueueSize(2), canbus.WithOverflow(canbus.DropOldest))
+	byDefault, _ := b.Subscribe(canbus.WithQueueSize(2)) // keeps the newest
 	for i := range uint32(5) {
 		f := seqFrame(i)
 		if err := a.Send(ctx, &f); err != nil {
@@ -129,38 +130,52 @@ func TestBusOverflowPolicies(t *testing.T) {
 	}
 	check(newest, 0, 1)
 	check(oldest, 3, 4)
-	if newest.Dropped() != 3 || oldest.Dropped() != 3 || b.Stats().Dropped != 6 {
-		t.Errorf("dropped %d %d %d", newest.Dropped(), oldest.Dropped(), b.Stats().Dropped)
+	check(byDefault, 3, 4)
+	if newest.Dropped() != 3 || oldest.Dropped() != 3 || byDefault.Dropped() != 3 || b.Stats().Dropped != 9 {
+		t.Errorf("dropped %d %d %d %d", newest.Dropped(), oldest.Dropped(), byDefault.Dropped(), b.Stats().Dropped)
 	}
 }
 
-func TestBusBlockingSubscriberLosesNothing(t *testing.T) {
+// TestBlockPolicyNeverWaits (CANB-4): a subscription with the deprecated
+// Block policy that stops taking frames does not hold the reader: another
+// subscription receives every frame, the Block subscription's losses are
+// counted, and the next frame it queues announces them.
+func TestBlockPolicyNeverWaits(t *testing.T) {
 	ctx := ctxT(t)
 	vb := virtual.New(virtual.Config{})
 	defer vb.Close()
 	pa, _ := vb.Open()
 	pb, _ := vb.Open(virtual.WithBlocking(), virtual.WithQueueSize(4))
-	vb2, _ := canbus.NewBus(pb)
-	defer vb2.Close()
-	s, _ := vb2.Subscribe(canbus.WithQueueSize(1), canbus.WithOverflow(canbus.Block))
-	const n = 2000
-	go func() {
-		for i := range uint32(n) {
-			f := seqFrame(i)
-			_ = pa.Send(ctx, &f)
-		}
-	}()
+	b, _ := canbus.NewBus(pb)
+	defer b.Close()
+	slow, _ := b.Subscribe(canbus.WithQueueSize(1), canbus.WithOverflow(canbus.Block))
+	other, _ := b.Subscribe()
+	const n = 200
 	for i := range uint32(n) {
-		f, err := s.Receive(ctx)
+		f := seqFrame(i)
+		if err := pa.Send(ctx, &f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range uint32(n) {
+		f, err := other.Receive(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := binary.BigEndian.Uint32(f.Data[:4]); got != i {
-			t.Fatalf("frame %d: got sequence %d (loss or reordering)", i, got)
+		if got := binary.BigEndian.Uint32(f.Data[:4]); got != i || f.LostBefore != 0 {
+			t.Fatalf("frame %d: got sequence %d, lost %d", i, got, f.LostBefore)
 		}
 	}
-	if s.Dropped() != 0 {
-		t.Fatal("blocking subscription dropped frames")
+	if slow.Dropped() != n-1 || other.Dropped() != 0 {
+		t.Fatalf("dropped %d and %d", slow.Dropped(), other.Dropped())
+	}
+	if f, err := slow.Receive(ctx); err != nil || binary.BigEndian.Uint32(f.Data[:4]) != 0 || f.LostBefore != 0 {
+		t.Fatalf("first frame of the Block subscription: %v, %v", f, err)
+	}
+	last := seqFrame(n)
+	_ = pa.Send(ctx, &last)
+	if f, err := slow.Receive(ctx); err != nil || binary.BigEndian.Uint32(f.Data[:4]) != n || f.LostBefore != n-1 {
+		t.Fatalf("next frame of the Block subscription: seq %d lost %d, %v", binary.BigEndian.Uint32(f.Data[:4]), f.LostBefore, err)
 	}
 }
 
@@ -297,7 +312,7 @@ func TestMetricsAndErrorState(t *testing.T) {
 	if b.Name() != "named" || b.Transport() != p {
 		t.Fatal("name/transport")
 	}
-	s, _ := b.Subscribe(canbus.WithFilters(canbus.FilterSet{ErrorMask: canbus.ErrClassAll}), canbus.WithQueueSize(1))
+	s, _ := b.Subscribe(canbus.WithFilters(canbus.FilterSet{ErrorMask: canbus.ErrClassAll}), canbus.WithQueueSize(1), canbus.WithOverflow(canbus.DropNewest))
 	steps := []struct {
 		info canbus.ErrorInfo
 		want canbus.State
@@ -328,9 +343,11 @@ func TestMetricsAndErrorState(t *testing.T) {
 	}
 	f := seqFrame(1)
 	_ = b.Send(ctx, &f)
+	waitFor(t, func() bool { return m.sent.Load() == 1 })
 	if m.sent.Load() != 1 || m.recv.Load() != int64(len(steps)) || m.drops.Load() != int64(len(steps)-1) || m.queued.Load() != 1 {
 		t.Errorf("metrics sent=%d recv=%d drops=%d queued=%d", m.sent.Load(), m.recv.Load(), m.drops.Load(), m.queued.Load())
 	}
+	waitFor(t, func() bool { lmu.Lock(); defer lmu.Unlock(); return strings.Contains(logs.String(), "state changed") })
 	m.mu.Lock()
 	got := strings.Join(m.states, ",")
 	m.mu.Unlock()
@@ -474,6 +491,11 @@ func TestRepeatedErrorStateReportedOnce(t *testing.T) {
 	}
 	// The frames are handled in order: active means both warnings were.
 	waitFor(t, func() bool { return b.Stats().RxErrors == 3 && b.State() == canbus.StateActive })
+	waitFor(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.states) > 0 && strings.HasSuffix(m.states[len(m.states)-1], ">active")
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	warnings := 0
@@ -532,28 +554,43 @@ func TestBusStress(t *testing.T) {
 			}
 		}(canbus.ID(0x100+s), port)
 	}
+	var finished atomic.Bool
 	var cwg sync.WaitGroup
 	for _, s := range subs {
 		cwg.Add(1)
 		go func(s *canbus.Subscription) {
 			defer cwg.Done()
 			next := map[canbus.ID]uint32{}
-			for range senders * perSender {
-				f, err := s.Receive(ctx)
+			var got, lost uint64
+			for {
+				rctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				f, err := s.Receive(rctx)
+				cancel()
 				if err != nil {
-					t.Error(err)
-					return
+					if finished.Load() {
+						break
+					}
+					continue
 				}
+				got++
+				lost += f.LostBefore
 				seq := binary.BigEndian.Uint32(f.Data[:4])
-				if seq != next[f.ID] {
-					t.Errorf("sender %X: got %d want %d", f.ID, seq, next[f.ID])
+				if seq < next[f.ID] {
+					t.Errorf("sender %X: got %d after %d (reordering)", f.ID, seq, next[f.ID]-1)
 					return
 				}
-				next[f.ID]++
+				next[f.ID] = seq + 1
+			}
+			// Every frame was either received or lost and counted, and
+			// no announced loss was not counted.
+			if got != s.Received() || got+s.Dropped() != senders*perSender || lost > s.Dropped() {
+				t.Errorf("received %d (%d queued), dropped %d, announced %d", got, s.Received(), s.Dropped(), lost)
 			}
 		}(s)
 	}
 	wg.Wait()
+	waitFor(t, func() bool { return b.Stats().RxFrames == senders*perSender })
+	finished.Store(true)
 	cwg.Wait()
 	close(stopChurn)
 }

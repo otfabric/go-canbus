@@ -107,10 +107,13 @@ Grouped into gaps and follow-ups, with what is not verified:
   `isotp.Conn` (`QueueSize`, default 16) is dropped with a Warn log entry;
   there is no counter for it, and after the bus under a Conn has ended,
   `Receive` returns `ErrClosed` once and then waits for its context.
-- Metrics callbacks (`canbus.Metrics`, `isotp.Metrics`) that run on a
-  reader goroutine must not call `Close` of the bus or connection they
-  observe: `Close` waits for that goroutine. They start it with
+- `Close` of a bus or connection called from one of its own `Metrics`
+  callbacks or log handlers returns only at the close timeout (default
+  1 s), with the callback counted as abandoned: start it with
   `go x.Close()`. OBSERVABILITY.md has the contract.
+- Observations (`Metrics` calls, log entries) that do not fit the
+  observation queue are dropped and counted
+  (`Stats().ObservationsDropped`), not delivered late.
 - pcapng: at most 65536 interface descriptions per section. A timestamp
   resolution (`if_tsresol`) finer than 64 bits hold (beyond 10^-19 s or
   2^-63 s) is a `*ParseError` for the packets of that interface.
@@ -158,8 +161,10 @@ Grouped into gaps and follow-ups, with what is not verified:
 - Physical values are float64: raw values beyond 2^53 lose precision in
   `Physical`; the raw API (`Value.Raw`, `Signed`, `RawString`,
   generated fields) is exact.
-- `Bus` subscriptions drop the newest frame on overflow by default;
-  `Block` applies backpressure to every subscriber.
+- `Bus` subscriptions drop the oldest queued frame on overflow by
+  default, keeping the newest (or the newest, `DropNewest`); no policy holds up the reader or another
+  subscription. A subscriber learns of its losses in-band
+  (`Frame.LostBefore`) and from `Subscription.Dropped`.
 - The virtual bus models delivery only: no arbitration, timing,
   acknowledgement, error confinement or retransmission. A corrupted frame
   arrives corrupted; a real bus would reject it by CRC.

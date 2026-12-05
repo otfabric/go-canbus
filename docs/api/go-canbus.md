@@ -34,6 +34,18 @@ const (
 CAN XL limits.
 
 ```go
+const DefaultCloseTimeout = time.Second
+```
+
+DefaultCloseTimeout bounds [Bus.Close](#func-bus-close) when [WithCloseTimeout](#func-withclosetimeout) does not set it.
+
+```go
+const DefaultObservationQueueSize = 1024
+```
+
+DefaultObservationQueueSize is the number of observations (calls into [Metrics](#type-metrics), log records) a [Bus](#type-bus) holds for its observation goroutine when [WithObservationQueueSize](#func-withobservationqueuesize) does not set it.
+
+```go
 const DefaultQueueSize = 1024
 ```
 
@@ -158,15 +170,27 @@ type Bus struct {
 	// t, when it carries CAN XL
 
 	// metrics, when it observes CAN XL
-	// metrics are not NopMetrics: the reader reports to them
-	// a logger is configured: the reader logs to it
+	// metrics are not NopMetrics: the bus reports to them
+	// a logger is configured: the bus logs to it
+
+	// nil when neither observe nor logs
+
+	// observation drops already logged (the observation goroutine's)
+
+	// the reader's calls into the transport
 
 	// closed when the reader has stopped
 
 	// copy on write
 	// why the reader stopped
 
+	// the reader delivers under RLock; Close ends the subscriptions under Lock
+
+	// closed when Close has returned
+
 	// WithStartOnSubscribe
+
+	// the transport's drop total, as the reader last read it
 
 	// the state of the reader goroutine
 
@@ -176,6 +200,8 @@ type Bus struct {
 Bus shares one [Transport](#type-transport) between many users. A single reader goroutine receives every frame and hands a copy to each [Subscription](#type-subscription) whose filters it passes; Send may be called from any goroutine.
 
 The Bus owns the transport: Close closes it. Subscriptions can be added and closed at any time, also while frames arrive. A frame read while no subscription exists reaches nobody: to receive from the first frame on, create the bus with [WithStartOnSubscribe](#func-withstartonsubscribe).
+
+The reader runs no application code other than the transport: it never waits for a subscriber, and [Metrics](#type-metrics) and the logger run on the bus's observation goroutine (see [Metrics](#type-metrics)).
 
 On an [XLTransport](#type-xltransport) the bus also carries CAN XL frames: [Bus.SendXL](#func-bus-sendxl) sends them and subscriptions opened [WithXL](#func-withxl) receive them.
 
@@ -193,7 +219,9 @@ NewBus starts a bus on t. The reader goroutine starts at once and keeps draining
 func (b *Bus) Close() error
 ```
 
-Close stops the reader, closes every subscription and the transport. It waits for the reader to stop. Close is safe to call more than once and from multiple goroutines; a call made while another one runs waits for it. Blocked Send calls and the blocked Receive calls of the subscriptions return ErrClosed. A [Metrics](#type-metrics) callback on the reader goroutine must not call it (it would wait for itself): it starts it with "go bus.Close()".
+Close stops the reader, closes every subscription and the transport, and delivers the observations still queued. It waits for each at most until the close timeout ([WithCloseTimeout](#func-withclosetimeout)) after it started: a transport's Close or Receive, or a [Metrics](#type-metrics) callback or log handler, that has not returned by then is abandoned (counted in [Stats](#type-stats).Abandoned until it returns; nothing the bus does depends on its result), and the observations still queued are dropped and counted.
+
+Close returns the error of the transport's Close, or an error wrapping ErrTimeout when that Close did not return in time. Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. Blocked Send calls and the blocked Receive calls of the subscriptions return ErrClosed. A callback may call Close; that Close waits for the observation goroutine, which runs the callback, so it returns at the close timeout and counts the callback as abandoned until it returns.
 
 #### func (Bus) Done
 
@@ -201,7 +229,7 @@ Close stops the reader, closes every subscription and the transport. It waits fo
 func (b *Bus) Done() <-chan struct{}
 ```
 
-Done returns a channel closed when the bus reader has stopped.
+Done returns a channel closed when the bus reader has stopped. After a Close that abandoned the reader (its transport's Receive ignored Close), it closes once that Receive returns.
 
 #### func (Bus) Err
 
@@ -225,7 +253,7 @@ Name returns the interface name of the bus, possibly "".
 func (b *Bus) Send(ctx context.Context, f *Frame) error
 ```
 
-Send validates the frame and transmits it. It is safe for concurrent use.
+Send validates the frame and transmits it. It is safe for concurrent use. Its [Metrics](#type-metrics) calls are made on the observation goroutine.
 
 #### func (Bus) SendXL
 
@@ -632,6 +660,16 @@ type Frame struct {
 	// Echo reports that the frame is the receiving socket's own
 	// transmission, delivered back because receive-own-messages is on.
 	Echo bool
+	// LostBefore is set by a [Subscription] on the frames it delivers:
+	// the number of frames lost since the frame it queued before this
+	// one. It counts the frames the subscription's full queue lost (also
+	// in [Subscription.Dropped]; under [DropOldest] they are older frames
+	// discarded to make room for this one) and the frames the transport
+	// reported lost ([DropCounter]) since then, which may include frames
+	// the subscription's filters would not have selected and may have
+	// arrived just before or after this frame. Zero means no loss was
+	// seen. It is ignored when sending.
+	LostBefore uint64
 }
 ```
 
@@ -818,13 +856,11 @@ type Metrics interface {
 
 Metrics is an optional callback interface for observing a [Bus](#type-bus). A nil Metrics disables collection.
 
-The methods are called synchronously, possibly from several goroutines at once; implementations must be safe for concurrent use and must not block. Frames passed to them must not be retained or modified. Embed [NopMetrics](#type-nopmetrics) to implement only some callbacks and to stay compatible when methods are added.
+Where they are called: every callback runs on the bus's observation goroutine, one at a time, in the order the bus observed the events (frames received and sent, drops, errors, state changes). The bus reader and the goroutines that call Send only queue an owned copy of what they observed; they never wait for a callback. The queue holds DefaultObservationQueueSize observations unless [WithObservationQueueSize](#func-withobservationqueuesize) sets another size; an observation that does not fit is dropped and counted ([Stats](#type-stats).ObservationsDropped, and a log entry once the goroutine catches up). So a callback that waits holds up only the callbacks after it, never a subscription or a Send. With no Metrics and no logger configured there is no such goroutine and nothing is queued. The frame passed to a callback is the bus's copy, valid during the call: do not retain or modify it. Embed [NopMetrics](#type-nopmetrics) to implement only some callbacks and to stay compatible when methods are added.
 
-Where they are called: OnFrameReceived, OnXLFrameReceived, OnDrop, OnQueue, OnError for "receive" and the OnStateChange that follows a received frame or a receive error on the reader goroutine of the bus, in the order of the frames, so a callback that waits holds up every subscription; OnFrameSent, OnXLFrameSent and OnError for "send" on the goroutine that called Send; the OnStateChange of [NewBus](#func-newbus) and of [Bus.Close](#func-bus-close) on the goroutine of that call.
+A callback may call any method of the bus and of its subscriptions. [Bus.Close](#func-bus-close) from a callback waits for the observation goroutine, that is for the callback itself: it returns after the close timeout ([WithCloseTimeout](#func-withclosetimeout)) and counts the callback as abandoned ([Stats](#type-stats).Abandoned) until it returns; starting it with "go bus.Close()" avoids the wait. Close delivers the observations queued before it within its bound; those it cannot deliver are dropped and counted, and no callback is started after it returns.
 
-A callback may call the other methods of the bus and of its subscriptions (Stats, State, Subscribe, Send, a subscription's Close). It must not call [Bus.Close](#func-bus-close): Close waits for the reader goroutine, which waits for the callback. A callback that closes the bus starts it with "go bus.Close()"; that Close completes once the callback has returned.
-
-A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to the logger of the bus ([WithLogger](#func-withlogger)). A panic is stopped where the bus calls the callback, and the bus goes on as if the callback had returned. A runtime.Goexit cannot be stopped: on the reader goroutine the bus goes on, on a new reader goroutine, as if the callback had returned (the frame is delivered, no subscription ends, [Bus.Err](#func-bus-err) stays nil); on the goroutine that called Send it ends that goroutine, as it would in the caller's own code, after the frame was handed to the transport.
+A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to the logger of the bus ([WithLogger](#func-withlogger)). A panic is stopped where the bus calls the callback; after a runtime.Goexit the observation goroutine goes on on a new goroutine. Either way the next observation is delivered, and the bus itself is not affected.
 
 ### type Namer
 
@@ -944,6 +980,14 @@ type Option func(*Bus) error
 
 Option configures a [Bus](#type-bus).
 
+#### func WithCloseTimeout
+
+```go
+func WithCloseTimeout(d time.Duration) Option
+```
+
+WithCloseTimeout bounds [Bus.Close](#func-bus-close) (default DefaultCloseTimeout): how long it waits for the transport's Close, for the reader and for the observations still queued. d must be positive.
+
 #### func WithInterfaceName
 
 ```go
@@ -960,7 +1004,7 @@ func WithLogger(l *slog.Logger) Option
 
 WithLogger logs bus events (state changes, receive errors, drops) to l. A nil logger, the default, logs nothing.
 
-The bus guards l's handler: an entry whose handler panics is lost, the failure is reported once more through the handler (dropped when that panics too), and the bus goes on. A handler that calls runtime.Goexit on the reader goroutine loses the entry, and the bus goes on on a new reader goroutine, as for a [Metrics](#type-metrics) callback.
+The bus calls l's handler (Enabled included) only on its observation goroutine, never on the reader or on the goroutine that calls Send; see [Metrics](#type-metrics) for that goroutine. The handler is guarded: an entry whose handler panics is lost, the failure is reported once more through the handler (dropped when that panics too), and the bus goes on. A handler that calls runtime.Goexit loses the entry, and the observation goroutine goes on on a new goroutine.
 
 #### func WithMetrics
 
@@ -968,7 +1012,15 @@ The bus guards l's handler: an entry whose handler panics is lost, the failure i
 func WithMetrics(m Metrics) Option
 ```
 
-WithMetrics reports frames, drops, errors and state changes to m. See [Metrics](#type-metrics) for the goroutines the callbacks run on, what they may call and what happens when one does not return normally.
+WithMetrics reports frames, drops, errors and state changes to m. See [Metrics](#type-metrics) for the goroutine the callbacks run on, what they may call and what happens when one does not return normally.
+
+#### func WithObservationQueueSize
+
+```go
+func WithObservationQueueSize(n int) Option
+```
+
+WithObservationQueueSize sets how many observations (calls into [Metrics](#type-metrics), log records) wait for the observation goroutine (default DefaultObservationQueueSize). An observation that does not fit is dropped and counted ([Stats](#type-stats).ObservationsDropped). n must be positive.
 
 #### func WithStartOnSubscribe
 
@@ -976,7 +1028,7 @@ WithMetrics reports frames, drops, errors and state changes to m. See [Metrics](
 func WithStartOnSubscribe() Option
 ```
 
-WithStartOnSubscribe defers the bus's reader until the first [Bus.Subscribe](#func-bus-subscribe) (or [Bus.Close](#func-bus-close)). Until then frames wait in the transport (a SocketCAN socket's receive buffer), so the first subscription sees them all; without this option the reader starts in NewBus and frames that arrive before the first subscription are lost. Error state ([Bus.State](#func-bus-state)) is tracked once the reader runs.
+WithStartOnSubscribe defers the bus's reader until the first [Bus.Subscribe](#func-bus-subscribe). Until then frames wait in the transport (a SocketCAN socket's receive buffer), so the first subscription sees them all; without this option the reader starts in NewBus and frames that arrive before the first subscription are lost. Error state ([Bus.State](#func-bus-state)) is tracked once the reader runs.
 
 ### type Overflow
 
@@ -984,19 +1036,23 @@ WithStartOnSubscribe defers the bus's reader until the first [Bus.Subscribe](#fu
 type Overflow uint8
 ```
 
-Overflow is the policy of a subscription whose queue is full.
+Overflow is the policy of a subscription whose queue is full. Under every policy the bus reader never waits for a subscriber: a frame that cannot be queued is lost for that subscription, counted ([Subscription.Dropped](#func-subscription-dropped), [Stats](#type-stats).Dropped) and announced on the next frame it delivers ([Frame.LostBefore](#func-frame-lostbefore)).
 
 ```go
 const (
-	// DropNewest discards the frame that does not fit (the default). The
-	// reader never waits for a slow subscriber.
+	// DropNewest discards the frame that does not fit.
 	DropNewest Overflow = iota
-	// DropOldest discards the oldest queued frame to make room.
+	// DropOldest discards the oldest queued frame to make room, so the
+	// queue holds the newest frames (the default since v0.12.0).
 	DropOldest
-	// Block makes the bus reader wait until the subscriber takes the
-	// frame. A slow subscriber then delays every other subscription and
-	// lets the transport's own queue overflow instead: use it only when
-	// losing frames in this process is worse.
+	// Block is DropNewest.
+	//
+	// Deprecated: Block made the bus reader wait until the subscriber
+	// took the frame, so one slow subscriber held up every other
+	// subscription of the bus. Since v0.12.0 no subscriber can: Block
+	// discards the frame that does not fit, as DropNewest. Size the queue
+	// ([WithQueueSize]) for the bursts the subscriber must absorb, and
+	// watch [Frame.LostBefore].
 	Block
 )
 ```
@@ -1094,6 +1150,15 @@ type Stats struct {
 	Dropped   uint64 // frames lost: kernel receive queue overflow, full subscription queues, injected faults
 	TxErrors  uint64 // failed send attempts
 	RxFailure uint64 // failed receive attempts other than cancellation
+
+	// ObservationsDropped counts the calls into Metrics and the log
+	// records of a [Bus] (or a transport) that were not made because its
+	// observation queue was full or Close ended it.
+	ObservationsDropped uint64
+	// Abandoned is the number of calls into application code (Metrics, a
+	// log handler, a transport's Receive or Close) that a bounded Close
+	// stopped waiting for and that have not returned yet.
+	Abandoned uint64
 }
 ```
 
@@ -1131,7 +1196,7 @@ WithFilters selects the frames the subscription receives. Without it, every data
 func WithOverflow(o Overflow) SubscribeOption
 ```
 
-WithOverflow sets the policy when the queue is full (default DropNewest).
+WithOverflow sets the policy when the queue is full (default DropOldest: the newest frames are kept).
 
 #### func WithQueueSize
 
@@ -1165,10 +1230,13 @@ type Subscription struct {
 	// without WithXL
 	// WithXL: every kind, in arrival order
 
+	// The reader's: the frames lost since the last frame queued, and the
+	// transport's drop total when it was queued.
+
 }
 ```
 
-Subscription receives the frames of a [Bus](#type-bus) that pass its filters, through a bounded queue. Its receive methods and Frames may be used from one goroutine at a time; Close and the counters from any.
+Subscription receives the frames of a [Bus](#type-bus) that pass its filters, through a bounded queue. The bus reader never waits for it: a frame that does not fit is lost for this subscription (see [Overflow](#type-overflow)), counted in [Subscription.Dropped](#func-subscription-dropped), and the next frame it delivers says how many were lost before it ([Frame.LostBefore](#func-frame-lostbefore), [XLFrame.LostBefore](#func-xlframe-lostbefore)). Its receive methods and Frames may be used from one goroutine at a time; Close and the counters from any.
 
 #### func (Subscription) Close
 
@@ -1192,7 +1260,7 @@ Done returns a channel closed when the subscription ends.
 func (s *Subscription) Dropped() uint64
 ```
 
-Dropped returns the number of frames lost because the queue was full.
+Dropped returns the number of frames lost because the queue was full. Each loss is also announced on the next frame queued ([Frame.LostBefore](#func-frame-lostbefore)).
 
 #### func (Subscription) Err
 
@@ -1308,6 +1376,16 @@ type XLFrame struct {
 	// Echo reports that the frame is the receiving socket's own
 	// transmission.
 	Echo bool
+	// LostBefore is set by a [Subscription] on the frames it delivers:
+	// the number of frames lost since the frame it queued before this
+	// one. It counts the frames the subscription's full queue lost (also
+	// in [Subscription.Dropped]; under [DropOldest] they are older frames
+	// discarded to make room for this one) and the frames the transport
+	// reported lost ([DropCounter]) since then, which may include frames
+	// the subscription's filters would not have selected and may have
+	// arrived just before or after this frame. Zero means no loss was
+	// seen. It is ignored when sending.
+	LostBefore uint64
 }
 ```
 

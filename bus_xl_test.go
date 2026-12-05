@@ -96,6 +96,7 @@ func TestBusXL(t *testing.T) {
 	if st := a.Stats(); st.TxFrames != 4 || st.TxBytes != 8 {
 		t.Fatalf("sender stats %+v", st)
 	}
+	waitFor(t, func() bool { return m.xlRecv.Load() == 3 && m.recv.Load() == 1 })
 	if m.xlRecv.Load() != 3 || m.recv.Load() != 1 {
 		t.Fatalf("metrics: %d XL, %d classic", m.xlRecv.Load(), m.recv.Load())
 	}
@@ -129,7 +130,9 @@ func TestBusXLUnsupportedAndClosed(t *testing.T) {
 	p, _ := vb.Open() // the bus is an XLTransport, the port refuses CAN XL
 	m := &countingMetrics{}
 	b, _ := canbus.NewBus(p, canbus.WithMetrics(m))
-	if err := b.SendXL(ctx, &x); !errors.Is(err, canbus.ErrUnsupported) || m.errs.Load() != 1 || b.Stats().TxErrors != 1 {
+	err := b.SendXL(ctx, &x)
+	waitFor(t, func() bool { return m.errs.Load() == 1 })
+	if !errors.Is(err, canbus.ErrUnsupported) || m.errs.Load() != 1 || b.Stats().TxErrors != 1 {
 		t.Fatalf("port without WithXL: %v, %d errors", err, m.errs.Load())
 	}
 	s, _ := b.Subscribe(canbus.WithXL())
@@ -185,7 +188,7 @@ func TestBusXLOverflowAndEcho(t *testing.T) {
 	p, _ := vb.Open(virtual.WithXL(), virtual.WithRecvOwn())
 	b, _ := canbus.NewBus(p, canbus.WithStartOnSubscribe())
 	defer b.Close()
-	newest, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(2))
+	newest, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(2), canbus.WithOverflow(canbus.DropNewest))
 	oldest, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(2), canbus.WithOverflow(canbus.DropOldest))
 	noEcho, _ := b.Subscribe(canbus.WithXL(), canbus.WithoutEcho())
 	for i := range 4 {
@@ -227,29 +230,32 @@ func TestBusXLBlocking(t *testing.T) {
 	b, _ := canbus.NewBus(pb, canbus.WithStartOnSubscribe())
 	defer a.Close()
 	defer b.Close()
+	// Block no longer makes the reader wait: the subscription that does
+	// not read loses frames, counted and announced; the other gets all.
 	s, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(1), canbus.WithOverflow(canbus.Block))
+	other, _ := b.Subscribe(canbus.WithXL())
 	const n = 200
-	go func() {
-		for i := range n {
-			x := canbus.XLFrame{Priority: uint16(i % 0x800), Data: []byte{byte(i)}}
-			_ = a.SendXL(ctx, &x)
-		}
-	}()
 	for i := range n {
-		x, err := s.ReceiveXL(ctx)
-		if err != nil || x.Data[0] != byte(i) {
+		x := canbus.XLFrame{Priority: uint16(i % 0x800), Data: []byte{byte(i)}}
+		_ = a.SendXL(ctx, &x)
+	}
+	for i := range n {
+		x, err := other.ReceiveXL(ctx)
+		if err != nil || x.Data[0] != byte(i) || x.LostBefore != 0 {
 			t.Fatalf("frame %d: %v %v", i, x, err)
 		}
 	}
-	if s.Dropped() != 0 {
+	if s.Dropped() != n-1 {
 		t.Fatalf("dropped %d", s.Dropped())
 	}
-	// A blocked delivery ends when the subscription closes.
-	x := canbus.XLFrame{Data: []byte{1}}
+	if x, err := s.ReceiveXL(ctx); err != nil || x.Data[0] != 0 {
+		t.Fatalf("first frame: %v %v", x, err)
+	}
+	x := canbus.XLFrame{Data: []byte{7}}
 	_ = a.SendXL(ctx, &x)
-	_ = a.SendXL(ctx, &x)
-	waitFor(t, func() bool { return s.Received() >= n+1 })
-	_ = s.Close()
+	if x, err := s.ReceiveXL(ctx); err != nil || x.Data[0] != 7 || x.LostBefore != n-1 {
+		t.Fatalf("frame after the losses: %v %v", x, err)
+	}
 }
 
 // TestBusXLOrder: a WithXL subscription returns CAN, CAN FD and CAN XL

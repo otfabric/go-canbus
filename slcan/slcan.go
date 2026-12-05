@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canbus"
+	"github.com/otfabric/go-canbus/internal/observe"
 	serial "github.com/otfabric/go-serial"
 )
 
@@ -105,7 +106,14 @@ type Conn struct {
 	polled bool
 
 	txFrames, txBytes, rxFrames, rxBytes, rxErrors, dropped, txErrors, rxFailures atomic.Uint64
+
+	abandoned atomic.Int64
+	rcall     *observe.Call // the reader's calls of rw.Read
 }
+
+// CloseTimeout bounds [Conn.Close]: how long it waits for the reader's
+// Read of the device and for the device's Close.
+const CloseTimeout = time.Second
 
 // New starts a Conn on rw, which it owns: Close closes it, and when New
 // returns an error it has closed rw. Unless cfg.NoCommands, it first sends
@@ -154,6 +162,7 @@ func newConn(rw io.ReadWriteCloser, cfg Config, polled bool) (*Conn, error) {
 	}
 	c := &Conn{rw: rw, cfg: cfg, polled: polled, ch: make(chan canbus.Frame, cfg.QueueSize), done: make(chan struct{}), ended: make(chan struct{}),
 		wsem: make(chan struct{}, 1), state: canbus.StateActive}
+	c.rcall = observe.NewCall(&c.abandoned)
 	c.filters.Store(&canbus.FilterSet{})
 	for _, s := range setup {
 		if _, err := rw.Write([]byte(s + "\r")); err != nil {
@@ -200,7 +209,13 @@ func (c *Conn) read() {
 	buf := make([]byte, 4096)
 	var line []byte
 	for {
+		if !c.rcall.Enter() {
+			return // Close gave up on the reader
+		}
 		n, err := c.rw.Read(buf)
+		if !c.rcall.Leave() {
+			return
+		}
 		if n < 0 {
 			n = 0 // go-serial before v0.1.7 returns -1 with the error of a failed read
 		}
@@ -413,24 +428,28 @@ func (c *Conn) sendClose() {
 		hasDeadline = wd.SetWriteDeadline(time.Now().Add(closeWriteTimeout)) == nil
 	}
 	written := make(chan struct{})
+	call := observe.NewCall(&c.abandoned)
+	call.Enter()
 	go func() {
 		defer func() { <-c.wsem }()
 		defer close(written)
+		defer call.Leave()
 		b := []byte("C\r")
 		if c.partial {
 			b = []byte("\rC\r")
 		}
 		_, _ = c.rw.Write(b)
 	}()
+	bound := closeWriteTimeout
 	if hasDeadline {
-		<-written
-		return
+		bound = CloseTimeout // the deadline ends the write: wait for it, but not without bound
 	}
-	t := time.NewTimer(closeWriteTimeout)
+	t := time.NewTimer(bound)
 	defer t.Stop()
 	select {
 	case <-written:
 	case <-t.C:
+		call.Abandon() // rw.Close below ends it, or it is counted until it returns
 	}
 }
 
@@ -468,12 +487,18 @@ func (c *Conn) Receive(ctx context.Context, f *canbus.Frame) error {
 // wait on the peer: the "C" is skipped while a Send is writing and given
 // at most 100 ms otherwise; the device is closed regardless, which ends
 // a write still blocked. Once the device is gone, errors of closing it
-// are not reported. Blocked Send and Receive calls return
-// [canbus.ErrClosed]. Close is safe to call more than once and from
-// multiple goroutines; a call made while another one runs waits for it.
+// are not reported. Close waits for the reader's Read of the device and
+// for the device's Close at most [CloseTimeout] after it started: one
+// still running then is abandoned and counted ([canbus.Stats].Abandoned)
+// until it returns, and Close then returns an error wrapping
+// [canbus.ErrTimeout] if the device's Close did not return. Blocked Send
+// and Receive calls return [canbus.ErrClosed]. Close is safe to call more
+// than once and from multiple goroutines; a call made while another one
+// runs waits for it (within the same bound).
 func (c *Conn) Close() error {
 	err := canbus.ErrClosed
 	c.closeOnce.Do(func() {
+		deadline := time.Now().Add(CloseTimeout)
 		close(c.done)
 		if !c.cfg.NoCommands {
 			c.sendClose()
@@ -481,9 +506,9 @@ func (c *Conn) Close() error {
 		// Once the device is gone, closing it may fail (a hung-up tty
 		// cannot restore its settings): that is not reported.
 		if c.polled {
-			<-c.ended // the reader sees done within one read timeout
-			err = c.rw.Close()
-			if c.readErr != nil {
+			ended := c.waitReader(deadline) // the reader sees done within one read timeout
+			err = c.closeRW(deadline)
+			if ended && c.readErr != nil {
 				err = nil
 			}
 		} else {
@@ -493,8 +518,8 @@ func (c *Conn) Close() error {
 				lost = true
 			default:
 			}
-			err = c.rw.Close() // unblocks the reader
-			<-c.ended
+			err = c.closeRW(deadline) // unblocks the reader
+			c.waitReader(deadline)
 			if lost {
 				err = nil
 			}
@@ -502,6 +527,30 @@ func (c *Conn) Close() error {
 	})
 	if errors.Is(err, canbus.ErrClosed) {
 		return nil
+	}
+	return err
+}
+
+// waitReader waits for the reader until deadline; past it, the reader is
+// abandoned. It reports whether the reader ended.
+func (c *Conn) waitReader(deadline time.Time) bool {
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case <-c.ended:
+		return true
+	case <-t.C:
+		c.rcall.Abandon()
+		return false
+	}
+}
+
+// closeRW closes the device on a goroutine of its own and waits for it
+// until deadline.
+func (c *Conn) closeRW(deadline time.Time) error {
+	err, ok := observe.Run(&c.abandoned, deadline, canbus.ErrClosed, c.rw.Close)
+	if !ok {
+		return fmt.Errorf("%w: slcan: the device's Close did not return within %v", canbus.ErrTimeout, CloseTimeout)
 	}
 	return err
 }
@@ -519,8 +568,12 @@ func (c *Conn) Capabilities() canbus.Capabilities {
 // Stats returns the counters. RxErrors counts delivered error frames,
 // RxFailure malformed records.
 func (c *Conn) Stats() canbus.Stats {
-	return canbus.Stats{TxFrames: c.txFrames.Load(), TxBytes: c.txBytes.Load(), RxFrames: c.rxFrames.Load(), RxErrors: c.rxErrors.Load(),
+	st := canbus.Stats{TxFrames: c.txFrames.Load(), TxBytes: c.txBytes.Load(), RxFrames: c.rxFrames.Load(), RxErrors: c.rxErrors.Load(),
 		RxBytes: c.rxBytes.Load(), Dropped: c.dropped.Load(), TxErrors: c.txErrors.Load(), RxFailure: c.rxFailures.Load()}
+	if n := c.abandoned.Load(); n > 0 {
+		st.Abandoned = uint64(n)
+	}
+	return st
 }
 
 // Drops returns the frames lost because Receive was not called fast

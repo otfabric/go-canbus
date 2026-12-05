@@ -224,3 +224,54 @@ func TestLoggerFailure(t *testing.T) {
 		})
 	}
 }
+
+// exitingSendPort is a bus transport whose first Send calls
+// runtime.Goexit instead of sending.
+type exitingSendPort struct {
+	*virtual.Port
+	once   sync.Once
+	exited chan struct{}
+}
+
+func (p *exitingSendPort) Send(ctx context.Context, f *canbus.Frame) error {
+	first := false
+	p.once.Do(func() { first = true })
+	if first {
+		close(p.exited)
+		runtime.Goexit()
+	}
+	return p.Port.Send(ctx, f)
+}
+
+// TestTransportSendGoexitOnReceiver: the bus transport's Send ends the
+// receiving goroutine while it sends a flow control. Reception goes on on
+// a new goroutine after that send: the message is reassembled, and the
+// next first frame is answered.
+func TestTransportSendGoexitOnReceiver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vb := virtual.New(virtual.Config{})
+		defer vb.Close()
+		port, _ := vb.Open()
+		peer, _ := vb.Open()
+		tr := &exitingSendPort{Port: port, exited: make(chan struct{})}
+		bus, err := canbus.NewBus(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bus.Close()
+		c, err := Dial(bus, Config{TxID: 0x7E0, RxID: 0x7E8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		peerSendHex(t, peer, "1014000102030405")
+		<-tr.exited
+		peerSendHex(t, peer, "2106070809000102")
+		peerSendHex(t, peer, "2203040506070809")
+		got, err := c.Receive(context.Background())
+		if err != nil || hex.EncodeToString(got) != "0001020304050607080900010203040506070809" {
+			t.Fatalf("message after the Goexit: %x, %v", got, err)
+		}
+		receiveTwenty(t, c, peer, []string{"300000"})
+	})
+}

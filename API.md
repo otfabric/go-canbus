@@ -15,10 +15,10 @@ has every symbol; this is the map.
 | `ErrorInfo`, `ParseError`, `NewErrorFrame`, `ErrorClass`, `ControllerStatus`, `ProtocolViolation` | Error frames |
 | `Transport` (+ optional `Filterer`, `Statser`, `DropCounter`, `Namer`, `Capabilitier`) | The transport contract |
 | `XLTransport` (`SendXL`, `ReceiveAny`), `XLKernelID`, `Filter.MatchXL`, `FilterSet.MatchXL`, `XLFrame.Clone` | CAN XL transports; filters select CAN XL frames as Linux's CAN_RAW_FILTER does (on VCID<<16 \| priority, as a standard identifier) |
-| `Bus`, `NewBus`, `WithLogger`, `WithMetrics`, `WithInterfaceName`, `WithStartOnSubscribe` | One transport shared by many users |
-| `Subscription`, `WithFilters`, `WithQueueSize`, `WithOverflow` (`DropNewest`, `DropOldest`, `Block`), `WithoutEcho` | Filtered, bounded receive queues |
+| `Bus`, `NewBus`, `WithLogger`, `WithMetrics`, `WithInterfaceName`, `WithStartOnSubscribe`, `WithObservationQueueSize` (`DefaultObservationQueueSize`), `WithCloseTimeout` (`DefaultCloseTimeout`) | One transport shared by many users; `Metrics` and the logger run on an observation goroutine of their own, and `Close` is bounded |
+| `Subscription`, `WithFilters`, `WithQueueSize`, `WithOverflow` (`DropOldest`, the default; `DropNewest`; `Block`, deprecated, is `DropNewest`), `WithoutEcho`, `Frame.LostBefore`, `XLFrame.LostBefore`, `Subscription.Dropped` | Filtered, bounded receive queues; the reader never waits for one, and a frame announces the frames lost before it |
 | `Bus.SendXL`, `WithXL`, `Subscription.ReceiveAny`, `ReceiveXL` | CAN XL through a bus on an `XLTransport`; a `WithXL` subscription has one queue of every kind in arrival order |
-| `Metrics`, `NopMetrics`, `XLMetrics`, `DropReason`, `State`, `Stats` | Observability |
+| `Metrics`, `NopMetrics`, `XLMetrics`, `DropReason`, `State`, `Stats` (`ObservationsDropped`, `Abandoned` among its counters) | Observability |
 | Errors | see [ERRORS.md](ERRORS.md) |
 
 Concurrency: `Bus.Send` from any goroutine; one `Subscription.Receive`
@@ -59,7 +59,7 @@ DataBitrate, DataSamplePoint, Set, Clear, RestartMs})`, `Restart`,
 | `Open(device, baud, Config)` | A serial adapter through go-serial (115200 baud by default; USB adapters ignore it) |
 | `New(io.ReadWriteCloser, Config)` | slcan over any byte stream: a pseudo-terminal, a TCP connection to a serial server. `New` and `Open` check the configuration before they write or open anything; when `New` returns an error it has closed the stream, and a failed `Open` leaves no port open |
 | `Config` (`Bitrate`, `DataBitrate`, `ListenOnly`, `NoCommands`, `Name`, `QueueSize`), `Bitrates`, `DataBitrates` | Setup: "C", "S0".."S9", "Y2"/"Y5", then "O" or "L"; `NoCommands` for peers that are not adapters |
-| `Conn` | `canbus.Transport` with `Name`, `Capabilities`, `Stats`, `Drops`, `SetFilters` (software; error frames only with an `ErrorMask`, as in SocketCAN) and `State` (controller state and error counters of the last "s" record); a lost device is `canbus.ErrInterfaceDown` |
+| `Conn` | `canbus.Transport` with `Name`, `Capabilities`, `Stats`, `Drops`, `SetFilters` (software; error frames only with an `ErrorMask`, as in SocketCAN) and `State` (controller state and error counters of the last "s" record); a lost device is `canbus.ErrInterfaceDown`. `Close` is bounded by `CloseTimeout`; `Stats().Abandoned` counts the device calls it stopped waiting for |
 | `AppendFrame`, `ParseFrame` | The record codec ("t", "T", "r", "R", "d", "D", "b", "B") |
 | `ParseErrorRecord`, `ParseStateRecord`, `StateFrame` | Adapter status: "e" (bus errors) and "s" (controller state, error counters) records, decoded into the error frames the Linux slcan driver delivers |
 
@@ -80,7 +80,9 @@ Duplicate, Delay, DelayBy, Corrupt, DropNext})`, `FaultStats`, `SetUp`,
 `Mixed`), `TxAddress`, `RxAddress`, `FD`, `TxDL`, `BRS`, `BlockSize`,
 `STmin`, `ForceTxSTmin`, `Padding`, `PadByte`, `TimeoutBs`, `TimeoutCr`,
 `MaxWait`, `MaxMessageSize`, `SendFlowWait`, `QueueSize`, `Logger`,
-`Metrics`. `EncodeSTmin`, `DecodeSTmin`.
+`Metrics`. `EncodeSTmin`, `DecodeSTmin`. `Conn.Stats` (`Stats`:
+`ObservationsDropped`, `Abandoned`), `ObservationQueueSize`,
+`CloseTimeout`.
 
 ## capture
 

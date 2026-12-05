@@ -12,28 +12,46 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canbus/internal/logguard"
+	"github.com/otfabric/go-canbus/internal/observe"
 )
 
-// Overflow is the policy of a subscription whose queue is full.
+// Overflow is the policy of a subscription whose queue is full. Under
+// every policy the bus reader never waits for a subscriber: a frame that
+// cannot be queued is lost for that subscription, counted
+// ([Subscription.Dropped], [Stats].Dropped) and announced on the next
+// frame it delivers ([Frame.LostBefore]).
 type Overflow uint8
 
 // Overflow policies.
 const (
-	// DropNewest discards the frame that does not fit (the default). The
-	// reader never waits for a slow subscriber.
+	// DropNewest discards the frame that does not fit.
 	DropNewest Overflow = iota
-	// DropOldest discards the oldest queued frame to make room.
+	// DropOldest discards the oldest queued frame to make room, so the
+	// queue holds the newest frames (the default since v0.12.0).
 	DropOldest
-	// Block makes the bus reader wait until the subscriber takes the
-	// frame. A slow subscriber then delays every other subscription and
-	// lets the transport's own queue overflow instead: use it only when
-	// losing frames in this process is worse.
+	// Block is DropNewest.
+	//
+	// Deprecated: Block made the bus reader wait until the subscriber
+	// took the frame, so one slow subscriber held up every other
+	// subscription of the bus. Since v0.12.0 no subscriber can: Block
+	// discards the frame that does not fit, as DropNewest. Size the queue
+	// ([WithQueueSize]) for the bursts the subscriber must absorb, and
+	// watch [Frame.LostBefore].
 	Block
 )
 
 // DefaultQueueSize is the queue capacity of a subscription that does not
 // set one.
 const DefaultQueueSize = 1024
+
+// DefaultObservationQueueSize is the number of observations (calls into
+// [Metrics], log records) a [Bus] holds for its observation goroutine
+// when [WithObservationQueueSize] does not set it.
+const DefaultObservationQueueSize = 1024
+
+// DefaultCloseTimeout bounds [Bus.Close] when [WithCloseTimeout] does not
+// set it.
+const DefaultCloseTimeout = time.Second
 
 // Bus shares one [Transport] between many users. A single reader
 // goroutine receives every frame and hands a copy to each [Subscription]
@@ -44,6 +62,10 @@ const DefaultQueueSize = 1024
 // subscription exists reaches nobody: to receive from the first frame on,
 // create the bus with [WithStartOnSubscribe].
 //
+// The reader runs no application code other than the transport: it never
+// waits for a subscriber, and [Metrics] and the logger run on the bus's
+// observation goroutine (see [Metrics]).
+//
 // On an [XLTransport] the bus also carries CAN XL frames: [Bus.SendXL]
 // sends them and subscriptions opened [WithXL] receive them.
 type Bus struct {
@@ -53,9 +75,16 @@ type Bus struct {
 	log       *slog.Logger
 	metrics   Metrics
 	xlMetrics XLMetrics // metrics, when it observes CAN XL
-	observe   bool      // metrics are not NopMetrics: the reader reports to them
-	logs      bool      // a logger is configured: the reader logs to it
+	observe   bool      // metrics are not NopMetrics: the bus reports to them
+	logs      bool      // a logger is configured: the bus logs to it
 	dc        DropCounter
+
+	obs          *observe.Lane[observation] // nil when neither observe nor logs
+	obsSize      int
+	obsDropped   uint64 // observation drops already logged (the observation goroutine's)
+	closeTimeout time.Duration
+	abandoned    atomic.Int64
+	rcall        *observe.Call // the reader's calls into the transport
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -65,12 +94,17 @@ type Bus struct {
 	subs atomic.Pointer[[]*Subscription] // copy on write
 	err  error                           // why the reader stopped
 
+	dmu       sync.RWMutex // the reader delivers under RLock; Close ends the subscriptions under Lock
+	subsEnded bool
+
 	state     atomic.Uint32
-	closeOnce sync.Once
+	closing   atomic.Bool
+	closed    chan struct{} // closed when Close has returned
 	startOnce sync.Once
 	lazy      bool // WithStartOnSubscribe
 
 	txFrames, txBytes, rxFrames, rxBytes, rxErrors, dropped, txErrors, rxFailures atomic.Uint64
+	tdrops                                                                        atomic.Uint64 // the transport's drop total, as the reader last read it
 
 	rd reader // the state of the reader goroutine
 }
@@ -81,28 +115,57 @@ type Option func(*Bus) error
 // WithLogger logs bus events (state changes, receive errors, drops) to l.
 // A nil logger, the default, logs nothing.
 //
-// The bus guards l's handler: an entry whose handler panics is lost, the
-// failure is reported once more through the handler (dropped when that
-// panics too), and the bus goes on. A handler that calls runtime.Goexit
-// on the reader goroutine loses the entry, and the bus goes on on a new
-// reader goroutine, as for a [Metrics] callback.
+// The bus calls l's handler (Enabled included) only on its observation
+// goroutine, never on the reader or on the goroutine that calls Send; see
+// [Metrics] for that goroutine. The handler is guarded: an entry whose
+// handler panics is lost, the failure is reported once more through the
+// handler (dropped when that panics too), and the bus goes on. A handler
+// that calls runtime.Goexit loses the entry, and the observation goroutine
+// goes on on a new goroutine.
 func WithLogger(l *slog.Logger) Option {
 	return func(b *Bus) error { b.log = l; return nil }
 }
 
 // WithMetrics reports frames, drops, errors and state changes to m. See
-// [Metrics] for the goroutines the callbacks run on, what they may call
+// [Metrics] for the goroutine the callbacks run on, what they may call
 // and what happens when one does not return normally.
 func WithMetrics(m Metrics) Option {
 	return func(b *Bus) error { b.metrics = m; return nil }
 }
 
+// WithObservationQueueSize sets how many observations (calls into
+// [Metrics], log records) wait for the observation goroutine (default
+// [DefaultObservationQueueSize]). An observation that does not fit is
+// dropped and counted ([Stats].ObservationsDropped). n must be positive.
+func WithObservationQueueSize(n int) Option {
+	return func(b *Bus) error {
+		if n <= 0 {
+			return fmt.Errorf("%w: observation queue size %d", ErrInvalidOption, n)
+		}
+		b.obsSize = n
+		return nil
+	}
+}
+
+// WithCloseTimeout bounds [Bus.Close] (default [DefaultCloseTimeout]): how
+// long it waits for the transport's Close, for the reader and for the
+// observations still queued. d must be positive.
+func WithCloseTimeout(d time.Duration) Option {
+	return func(b *Bus) error {
+		if d <= 0 {
+			return fmt.Errorf("%w: close timeout %v", ErrInvalidOption, d)
+		}
+		b.closeTimeout = d
+		return nil
+	}
+}
+
 // WithStartOnSubscribe defers the bus's reader until the first
-// [Bus.Subscribe] (or [Bus.Close]). Until then frames wait in the
-// transport (a SocketCAN socket's receive buffer), so the first
-// subscription sees them all; without this option the reader starts in
-// NewBus and frames that arrive before the first subscription are lost.
-// Error state ([Bus.State]) is tracked once the reader runs.
+// [Bus.Subscribe]. Until then frames wait in the transport (a SocketCAN
+// socket's receive buffer), so the first subscription sees them all;
+// without this option the reader starts in NewBus and frames that arrive
+// before the first subscription are lost. Error state ([Bus.State]) is
+// tracked once the reader runs.
 func WithStartOnSubscribe() Option {
 	return func(b *Bus) error { b.lazy = true; return nil }
 }
@@ -120,7 +183,8 @@ func NewBus(t Transport, opts ...Option) (*Bus, error) {
 	if t == nil {
 		return nil, fmt.Errorf("%w: nil transport", ErrInvalidOption)
 	}
-	b := &Bus{t: t, done: make(chan struct{})}
+	b := &Bus{t: t, done: make(chan struct{}), closed: make(chan struct{}),
+		obsSize: DefaultObservationQueueSize, closeTimeout: DefaultCloseTimeout}
 	if n, ok := t.(Namer); ok {
 		b.iface = n.Name()
 	}
@@ -144,6 +208,10 @@ func NewBus(t Transport, opts ...Option) (*Bus, error) {
 	b.xlMetrics, _ = b.metrics.(XLMetrics)
 	b.xt, _ = t.(XLTransport)
 	b.dc, _ = t.(DropCounter)
+	b.rcall = observe.NewCall(&b.abandoned)
+	if b.observe || b.logs {
+		b.obs = observe.NewLane(b.obsSize, &b.abandoned, b.deliverObservation)
+	}
 	empty := []*Subscription{}
 	b.subs.Store(&empty)
 	b.ctx, b.cancel = context.WithCancel(context.Background())
@@ -164,7 +232,7 @@ func (b *Bus) Name() string { return b.iface }
 func (b *Bus) Transport() Transport { return b.t }
 
 // Send validates the frame and transmits it. It is safe for concurrent
-// use.
+// use. Its [Metrics] calls are made on the observation goroutine.
 func (b *Bus) Send(ctx context.Context, f *Frame) error {
 	if err := f.Validate(); err != nil {
 		return err
@@ -177,13 +245,17 @@ func (b *Bus) Send(ctx context.Context, f *Frame) error {
 	if err := b.t.Send(ctx, f); err != nil {
 		if ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
 			b.txErrors.Add(1)
-			b.metrics.OnError(b.iface, "send", err)
+			if b.observe {
+				b.push(observation{kind: reportError, op: "send", err: err}, nil)
+			}
 		}
 		return err
 	}
 	b.txFrames.Add(1)
 	b.txBytes.Add(uint64(len(f.Payload())))
-	b.metrics.OnFrameSent(b.iface, f)
+	if b.observe {
+		b.push(observation{kind: reportFrameSent, f: *f}, nil)
+	}
 	return nil
 }
 
@@ -205,14 +277,18 @@ func (b *Bus) SendXL(ctx context.Context, x *XLFrame) error {
 	if err := b.xt.SendXL(ctx, x); err != nil {
 		if ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
 			b.txErrors.Add(1)
-			b.metrics.OnError(b.iface, "send", err)
+			if b.observe {
+				b.push(observation{kind: reportError, op: "send", err: err}, nil)
+			}
 		}
 		return err
 	}
 	b.txFrames.Add(1)
 	b.txBytes.Add(uint64(len(x.Data)))
-	if b.xlMetrics != nil {
-		b.xlMetrics.OnXLFrameSent(b.iface, x)
+	if b.observe && b.xlMetrics != nil {
+		o := observation{kind: reportXLFrameSent, x: *x}
+		o.x.Data = nil
+		b.push(o, x.Data)
 	}
 	return nil
 }
@@ -220,23 +296,34 @@ func (b *Bus) SendXL(ctx context.Context, x *XLFrame) error {
 // State returns the current bus state.
 func (b *Bus) State() State { return State(b.state.Load() & 0xFF) }
 
+// setState changes the state and queues its reports.
 func (b *Bus) setState(s State) {
 	old := State(b.state.Swap(uint32(s)) & 0xFF) // state only ever holds a State
-	if old != s {
-		b.metrics.OnStateChange(b.iface, old, s)
-		if old != StateUnknown {
-			b.log.Info("canbus: state changed", "interface", b.iface, "from", old.String(), "to", s.String())
-		}
+	if old == s {
+		return
+	}
+	if b.observe {
+		b.push(observation{kind: reportState, from: old, to: s}, nil)
+	}
+	if b.logs && old != StateUnknown {
+		b.push(observation{kind: reportStateLog, from: old, to: s}, nil)
 	}
 }
 
 // Stats returns the bus counters.
 func (b *Bus) Stats() Stats {
-	return Stats{
+	st := Stats{
 		TxFrames: b.txFrames.Load(), TxBytes: b.txBytes.Load(),
 		RxFrames: b.rxFrames.Load(), RxBytes: b.rxBytes.Load(), RxErrors: b.rxErrors.Load(),
 		Dropped: b.dropped.Load(), TxErrors: b.txErrors.Load(), RxFailure: b.rxFailures.Load(),
 	}
+	if b.obs != nil {
+		st.ObservationsDropped = b.obs.Dropped()
+	}
+	if n := b.abandoned.Load(); n > 0 {
+		st.Abandoned = uint64(n)
+	}
+	return st
 }
 
 // Err returns why the reader stopped: nil while it runs, [ErrClosed] after
@@ -247,48 +334,88 @@ func (b *Bus) Err() error {
 	return b.err
 }
 
-// Done returns a channel closed when the bus reader has stopped.
+// Done returns a channel closed when the bus reader has stopped. After a
+// Close that abandoned the reader (its transport's Receive ignored Close),
+// it closes once that Receive returns.
 func (b *Bus) Done() <-chan struct{} { return b.done }
 
-// Close stops the reader, closes every subscription and the transport.
-// It waits for the reader to stop. Close is safe to call more than once
-// and from multiple goroutines; a call made while another one runs waits
-// for it. Blocked Send calls and the blocked Receive calls of the
-// subscriptions return [ErrClosed]. A [Metrics] callback on the reader
-// goroutine must not call it (it would wait for itself): it starts it with
-// "go bus.Close()".
+// Close stops the reader, closes every subscription and the transport,
+// and delivers the observations still queued. It waits for each at most
+// until the close timeout ([WithCloseTimeout]) after it started: a
+// transport's Close or Receive, or a [Metrics] callback or log handler,
+// that has not returned by then is abandoned (counted in
+// [Stats].Abandoned until it returns; nothing the bus does depends on its
+// result), and the observations still queued are dropped and counted.
+//
+// Close returns the error of the transport's Close, or an error wrapping
+// [ErrTimeout] when that Close did not return in time. Close is safe to
+// call more than once and from multiple goroutines: a later call waits
+// for the first to finish (within the same bound) and returns nil. Blocked
+// Send calls and the blocked Receive calls of the subscriptions return
+// [ErrClosed]. A callback may call Close; that Close waits for the
+// observation goroutine, which runs the callback, so it returns at the
+// close timeout and counts the callback as abandoned until it returns.
 func (b *Bus) Close() error {
-	var err error
-	b.closeOnce.Do(func() {
-		b.mu.Lock()
-		if b.err == nil {
-			b.err = ErrClosed
-		}
-		b.mu.Unlock()
-		b.cancel()
-		err = b.t.Close()
-		b.start() // a deferred reader ends at once and closes the subscriptions
-		<-b.done
-		b.setState(StateClosed)
-	})
+	if !b.closing.CompareAndSwap(false, true) {
+		<-b.closed
+		return nil
+	}
+	defer close(b.closed)
+	deadline := time.Now().Add(b.closeTimeout)
+	b.mu.Lock()
+	if b.err == nil {
+		b.err = ErrClosed
+	}
+	b.mu.Unlock()
+	b.cancel()
+	err := b.closeTransport(deadline)
+	b.startOnce.Do(func() { close(b.done) }) // a deferred reader that never started
+	t := time.NewTimer(time.Until(deadline))
+	select {
+	case <-b.done:
+	case <-t.C:
+		b.rcall.Abandon()
+	}
+	t.Stop()
+	b.closeSubs()
+	b.setState(StateClosed)
+	if b.obs != nil {
+		b.obs.Close(deadline)
+	}
 	return err
 }
 
-// run is the reader goroutine. Code the reader calls may end its goroutine
-// with runtime.Goexit: a [Metrics] callback, the logger's handler, an
-// application's [Transport]. The reader then goes on on a new goroutine,
-// after that call: its state is in b.rd, and every call into such code is
-// the last step the reader records before making it. A panic is not
-// recovered here: Metrics and the logger are guarded where they are
-// called, and a panic elsewhere ends the process.
+// closeTransport closes the transport on a goroutine of its own and waits
+// for it until deadline.
+func (b *Bus) closeTransport(deadline time.Time) error {
+	err, ok := observe.Run(&b.abandoned, deadline, errTransportExited, b.t.Close)
+	if !ok {
+		return fmt.Errorf("%w: the transport's Close did not return within %v", ErrTimeout, b.closeTimeout)
+	}
+	return err
+}
+
+// push queues an observation for the observation goroutine.
+func (b *Bus) push(o observation, payload []byte) {
+	if b.obs != nil {
+		b.obs.Push(o, payload)
+	}
+}
+
+// run is the reader goroutine. It calls no application code but the
+// transport, which may end the goroutine with runtime.Goexit: the reader
+// then goes on on a new goroutine, after that call (its state is in
+// b.rd), unless Close abandoned it meanwhile.
 func (b *Bus) run() {
 	returned := false
 	defer func() {
-		if !returned {
+		if !returned && b.rcall.Leave() {
 			go b.run()
 			return
 		}
-		b.closeSubs()
+		if returned {
+			b.closeSubs()
+		}
 		close(b.done)
 	}()
 	b.read(&b.rd)
@@ -303,10 +430,9 @@ var errTransportExited = errors.New("canbus: the transport ended the reader goro
 type readerStage uint8
 
 const (
-	stageReceive       readerStage = iota // read the next frame
-	stageSubscriptions                    // the frame's reports are made: take the subscriptions
-	stageDeliver                          // deliver the frame to subs[sub:]
-	stageBackoff                          // wait after a failed receive
+	stageReceive readerStage = iota // read the next frame
+	stageDeliver                    // deliver the frame read
+	stageBackoff                    // wait after a failed receive
 )
 
 // reader is the state of the bus reader. Only the reader goroutine uses
@@ -319,38 +445,74 @@ type reader struct {
 	lastDrops   uint64
 	backoff     time.Duration
 	stage       readerStage
-	inTransport bool            // in a call of the transport
-	subs        []*Subscription // the subscriptions of the frame (not modified: copy on write)
-	sub         int             // the next subscription to deliver to
-	reports     []report        // the calls into Metrics and the logger still to make, in order
-	next        int             // the next report to make
+	inTransport bool // in a call of the transport
 }
 
-func (rd *reader) add(r report) { rd.reports = append(rd.reports, r) }
-
-// reportKind is the call a report makes.
+// reportKind is the call an observation makes.
 type reportKind uint8
 
 const (
-	reportDrop     reportKind = iota + 1 // Metrics.OnDrop
-	reportDropLog                        // the log entry of a transport's drops
-	reportError                          // Metrics.OnError for "receive"
-	reportErrorLog                       // the log entry of a failed receive
-	reportState                          // Metrics.OnStateChange
-	reportStateLog                       // the log entry of a state change
-	reportFrame                          // Metrics.OnFrameReceived of the frame read
-	reportXLFrame                        // XLMetrics.OnXLFrameReceived of the frame read
-	reportQueue                          // Metrics.OnQueue
+	reportDrop        reportKind = iota + 1 // Metrics.OnDrop
+	reportDropLog                           // the log entry of a transport's drops
+	reportError                             // Metrics.OnError
+	reportErrorLog                          // the log entry of a failed receive
+	reportState                             // Metrics.OnStateChange
+	reportStateLog                          // the log entry of a state change
+	reportFrame                             // Metrics.OnFrameReceived
+	reportXLFrame                           // XLMetrics.OnXLFrameReceived
+	reportQueue                             // Metrics.OnQueue
+	reportFrameSent                         // Metrics.OnFrameSent
+	reportXLFrameSent                       // XLMetrics.OnXLFrameSent
 )
 
-// report is one call of the reader into Metrics or the logger.
-type report struct {
+// observation is one call into Metrics or the logger, with the values it
+// needs, owned by the bus. A CAN XL frame's payload travels beside it.
+type observation struct {
 	kind            reportKind
 	reason          DropReason
 	from, to        State
 	n               uint64
 	depth, capacity int
+	op              string
 	err             error
+	f               Frame
+	x               XLFrame // Data: the payload given with it
+}
+
+// deliverObservation makes the call of o on the observation goroutine.
+func (b *Bus) deliverObservation(o *observation, payload []byte) {
+	if d := b.obs.Dropped(); d > b.obsDropped && b.logs {
+		b.log.Warn("canbus: observations dropped", "interface", b.iface, "count", d-b.obsDropped)
+		b.obsDropped = d
+	}
+	switch o.kind {
+	case reportDrop:
+		b.metrics.OnDrop(b.iface, o.reason, o.n)
+	case reportDropLog:
+		b.log.Warn("canbus: frames lost", "interface", b.iface, "reason", o.reason.String(), "count", o.n)
+	case reportError:
+		b.metrics.OnError(b.iface, o.op, o.err)
+	case reportErrorLog:
+		b.log.Warn("canbus: receive failed", "interface", b.iface, "error", o.err)
+	case reportState:
+		b.metrics.OnStateChange(b.iface, o.from, o.to)
+	case reportStateLog:
+		b.log.Info("canbus: state changed", "interface", b.iface, "from", o.from.String(), "to", o.to.String())
+	case reportFrame:
+		b.metrics.OnFrameReceived(b.iface, &o.f)
+	case reportXLFrame:
+		x := o.x
+		x.Data = payload
+		b.xlMetrics.OnXLFrameReceived(b.iface, &x)
+	case reportQueue:
+		b.metrics.OnQueue(b.iface, o.depth, o.capacity)
+	case reportFrameSent:
+		b.metrics.OnFrameSent(b.iface, &o.f)
+	case reportXLFrameSent:
+		x := o.x
+		x.Data = payload
+		b.xlMetrics.OnXLFrameSent(b.iface, &x)
+	}
 }
 
 // read runs the reader until the bus closes or the transport ends. It
@@ -362,27 +524,14 @@ func (b *Bus) read(rd *reader) {
 		b.receiveFailed(rd, errTransportExited)
 	}
 	for {
-		b.emit(rd)
 		switch rd.stage {
 		case stageReceive:
 			if !b.receive(rd) {
-				b.emit(rd)
 				return
 			}
-		case stageSubscriptions:
-			rd.subs, rd.sub, rd.stage = *b.subs.Load(), 0, stageDeliver
 		case stageDeliver:
-			if rd.sub == len(rd.subs) {
-				rd.subs, rd.stage = nil, stageReceive
-				continue
-			}
-			s := rd.subs[rd.sub]
-			rd.sub++
-			if rd.xl {
-				s.deliverXL(&rd.x, rd)
-			} else {
-				s.deliver(&rd.f, rd)
-			}
+			rd.stage = stageReceive
+			b.deliver(rd)
 		case stageBackoff:
 			// Back off on repeated failures so a failing transport does
 			// not spin, but stay responsive to Close.
@@ -397,48 +546,30 @@ func (b *Bus) read(rd *reader) {
 	}
 }
 
-// emit makes the reports still to make. Each is marked made before its
-// call, so a goroutine that takes over after a runtime.Goexit goes on with
-// the next.
-func (b *Bus) emit(rd *reader) {
-	if len(rd.reports) == 0 {
+// deliver hands the frame read to every subscription whose filters it
+// passes. Nothing here waits: a full queue loses the frame for that
+// subscription.
+func (b *Bus) deliver(rd *reader) {
+	b.dmu.RLock()
+	defer b.dmu.RUnlock()
+	if b.subsEnded {
 		return
 	}
-	for rd.next < len(rd.reports) {
-		r := rd.reports[rd.next]
-		rd.next++
-		b.report(rd, r)
-	}
-	clear(rd.reports) // no error kept alive
-	rd.reports, rd.next = rd.reports[:0], 0
-}
-
-func (b *Bus) report(rd *reader, r report) {
-	switch r.kind {
-	case reportDrop:
-		b.metrics.OnDrop(b.iface, r.reason, r.n)
-	case reportDropLog:
-		b.log.Warn("canbus: frames lost", "interface", b.iface, "reason", r.reason.String(), "count", r.n)
-	case reportError:
-		b.metrics.OnError(b.iface, "receive", r.err)
-	case reportErrorLog:
-		b.log.Warn("canbus: receive failed", "interface", b.iface, "error", r.err)
-	case reportState:
-		b.metrics.OnStateChange(b.iface, r.from, r.to)
-	case reportStateLog:
-		b.log.Info("canbus: state changed", "interface", b.iface, "from", r.from.String(), "to", r.to.String())
-	case reportFrame:
-		b.metrics.OnFrameReceived(b.iface, &rd.f)
-	case reportXLFrame:
-		b.xlMetrics.OnXLFrameReceived(b.iface, &rd.x)
-	case reportQueue:
-		b.metrics.OnQueue(b.iface, r.depth, r.capacity)
+	for _, s := range *b.subs.Load() {
+		if rd.xl {
+			s.deliverXL(&rd.x, rd.lastDrops)
+		} else {
+			s.deliver(&rd.f, rd.lastDrops)
+		}
 	}
 }
 
-// receive reads the next frame into rd and records what it changes and
-// the reports it needs. It reports false when the reader is to stop.
+// receive reads the next frame into rd and records what it changes. It
+// reports false when the reader is to stop.
 func (b *Bus) receive(rd *reader) bool {
+	if !b.rcall.Enter() {
+		return false // Close gave up on the reader
+	}
 	var err error
 	rd.inTransport = true
 	if b.xt != nil {
@@ -451,16 +582,20 @@ func (b *Bus) receive(rd *reader) bool {
 		if n, reason := b.dc.Drops(); n > rd.lastDrops {
 			d := n - rd.lastDrops
 			rd.lastDrops = n
+			b.tdrops.Store(n)
 			b.dropped.Add(d)
 			if b.observe {
-				rd.add(report{kind: reportDrop, reason: reason, n: d})
+				b.push(observation{kind: reportDrop, reason: reason, n: d}, nil)
 			}
 			if b.logs {
-				rd.add(report{kind: reportDropLog, reason: reason, n: d})
+				b.push(observation{kind: reportDropLog, reason: reason, n: d}, nil)
 			}
 		}
 	}
 	rd.inTransport = false
+	if !b.rcall.Leave() {
+		return false // Close abandoned the reader while it was in the transport
+	}
 	if err != nil {
 		if b.ctx.Err() != nil || errors.Is(err, ErrClosed) {
 			b.mu.Lock()
@@ -475,13 +610,15 @@ func (b *Bus) receive(rd *reader) bool {
 	}
 	rd.backoff = 0
 	if b.State() == StateDown {
-		b.changeState(rd, StateActive)
+		b.setState(StateActive)
 	}
 	b.rxFrames.Add(1)
 	if rd.xl {
 		b.rxBytes.Add(uint64(len(rd.x.Data)))
 		if b.observe && b.xlMetrics != nil {
-			rd.add(report{kind: reportXLFrame})
+			o := observation{kind: reportXLFrame, x: rd.x}
+			o.x.Data = nil
+			b.push(o, rd.x.Data)
 		}
 	} else {
 		if rd.f.Flags&FlagError != 0 {
@@ -491,10 +628,10 @@ func (b *Bus) receive(rd *reader) bool {
 			b.rxBytes.Add(uint64(len(rd.f.Payload())))
 		}
 		if b.observe {
-			rd.add(report{kind: reportFrame})
+			b.push(observation{kind: reportFrame, f: rd.f}, nil)
 		}
 	}
-	rd.stage = stageSubscriptions
+	rd.stage = stageDeliver
 	return true
 }
 
@@ -503,30 +640,16 @@ func (b *Bus) receive(rd *reader) bool {
 func (b *Bus) receiveFailed(rd *reader, err error) {
 	b.rxFailures.Add(1)
 	if b.observe {
-		rd.add(report{kind: reportError, err: err})
+		b.push(observation{kind: reportError, op: "receive", err: err}, nil)
 	}
 	if b.logs {
-		rd.add(report{kind: reportErrorLog, err: err})
+		b.push(observation{kind: reportErrorLog, err: err}, nil)
 	}
 	if errors.Is(err, ErrInterfaceDown) {
-		b.changeState(rd, StateDown)
+		b.setState(StateDown)
 	}
 	rd.backoff = min(max(2*rd.backoff, time.Millisecond), time.Second)
 	rd.stage = stageBackoff
-}
-
-// changeState is setState on the reader: the reports are made by emit.
-func (b *Bus) changeState(rd *reader, s State) {
-	old := State(b.state.Swap(uint32(s)) & 0xFF) // state only ever holds a State
-	if old == s {
-		return
-	}
-	if b.observe {
-		rd.add(report{kind: reportState, from: old, to: s})
-	}
-	if b.logs && old != StateUnknown {
-		rd.add(report{kind: reportStateLog, from: old, to: s})
-	}
 }
 
 // trackErrorState follows the controller state reported by the error
@@ -535,23 +658,28 @@ func (b *Bus) trackErrorState(rd *reader) {
 	info, _ := ParseError(&rd.f)
 	switch {
 	case info.Class&ErrClassBusOff != 0:
-		b.changeState(rd, StateBusOff)
+		b.setState(StateBusOff)
 	case info.Class&ErrClassRestarted != 0:
-		b.changeState(rd, StateActive)
+		b.setState(StateActive)
 	case info.Class&ErrClassController != 0:
 		c := info.Controller
 		switch {
 		case c&(CtrlRxPassive|CtrlTxPassive) != 0:
-			b.changeState(rd, StatePassive)
+			b.setState(StatePassive)
 		case c&(CtrlRxWarning|CtrlTxWarning) != 0:
-			b.changeState(rd, StateWarning)
+			b.setState(StateWarning)
 		case c&CtrlActive != 0:
-			b.changeState(rd, StateActive)
+			b.setState(StateActive)
 		}
 	}
 }
 
+// closeSubs ends every subscription with the reason the reader stopped.
+// No frame is delivered after it.
 func (b *Bus) closeSubs() {
+	b.dmu.Lock()
+	b.subsEnded = true
+	b.dmu.Unlock()
 	b.mu.Lock()
 	subs := *b.subs.Load()
 	empty := []*Subscription{}
@@ -596,7 +724,7 @@ func WithQueueSize(n int) SubscribeOption {
 }
 
 // WithOverflow sets the policy when the queue is full (default
-// [DropNewest]).
+// [DropOldest]: the newest frames are kept).
 func WithOverflow(o Overflow) SubscribeOption {
 	return func(s *Subscription) { s.overflow = o }
 }
@@ -610,7 +738,7 @@ func WithoutEcho() SubscribeOption {
 // Subscribe adds a subscription. It returns [ErrClosed] when the bus is
 // closed.
 func (b *Bus) Subscribe(opts ...SubscribeOption) (*Subscription, error) {
-	s := &Subscription{bus: b, capacity: DefaultQueueSize, done: make(chan struct{})}
+	s := &Subscription{bus: b, capacity: DefaultQueueSize, overflow: DropOldest, done: make(chan struct{})}
 	for _, o := range opts {
 		o(s)
 	}
@@ -624,6 +752,7 @@ func (b *Bus) Subscribe(opts ...SubscribeOption) (*Subscription, error) {
 	if b.err != nil {
 		return nil, ErrClosed
 	}
+	s.seen = b.tdrops.Load()
 	old := *b.subs.Load()
 	next := make([]*Subscription, len(old), len(old)+1)
 	copy(next, old)
@@ -647,8 +776,12 @@ func (b *Bus) unsubscribe(s *Subscription) {
 }
 
 // Subscription receives the frames of a [Bus] that pass its filters,
-// through a bounded queue. Its receive methods and Frames may be used
-// from one goroutine at a time; Close and the counters from any.
+// through a bounded queue. The bus reader never waits for it: a frame
+// that does not fit is lost for this subscription (see [Overflow]),
+// counted in [Subscription.Dropped], and the next frame it delivers says
+// how many were lost before it ([Frame.LostBefore],
+// [XLFrame.LostBefore]). Its receive methods and Frames may be used from
+// one goroutine at a time; Close and the counters from any.
 type Subscription struct {
 	bus      *Bus
 	filters  FilterSet
@@ -665,10 +798,27 @@ type Subscription struct {
 	err      error
 	received atomic.Uint64
 	dropped  atomic.Uint64
+
+	// The reader's: the frames lost since the last frame queued, and the
+	// transport's drop total when it was queued.
+	gap, seen uint64
 }
 
-// deliver queues f for s on the reader; its reports go to rd.
-func (s *Subscription) deliver(f *Frame, rd *reader) {
+// lost returns the LostBefore of the next frame queued when the
+// transport's drop total is tdrops.
+func (s *Subscription) lost(tdrops uint64) uint64 { return s.gap + (tdrops - s.seen) }
+
+// queued records that a frame was queued.
+func (s *Subscription) queued(tdrops uint64) {
+	s.gap, s.seen = 0, tdrops
+	if s.bus.observe {
+		s.bus.push(observation{kind: reportQueue, depth: len(s.ch) + len(s.ach), capacity: s.capacity}, nil)
+	}
+}
+
+// deliver queues f for s on the reader; tdrops is the transport's drop
+// total.
+func (s *Subscription) deliver(f *Frame, tdrops uint64) {
 	if s.noEcho && f.Echo {
 		return
 	}
@@ -679,17 +829,17 @@ func (s *Subscription) deliver(f *Frame, rd *reader) {
 	s.received.Add(1)
 	var ok bool
 	if s.xl {
-		ok = enqueue(s, s.ach, anyFrame{f: *f}, rd)
+		a := anyFrame{f: *f}
+		ok = s.enqueueAny(&a, tdrops)
 	} else {
-		ok = enqueue(s, s.ch, *f, rd)
+		v := *f
+		ok = s.enqueue(&v, tdrops)
 	}
 	if !ok {
 		s.received.Add(^uint64(0))
 		return
 	}
-	if s.bus.observe {
-		rd.add(report{kind: reportQueue, depth: len(s.ch) + len(s.ach), capacity: s.capacity})
-	}
+	s.queued(tdrops)
 }
 
 // anyFrame is a queued frame of a subscription opened WithXL: f, or the
@@ -700,62 +850,95 @@ type anyFrame struct {
 	xl bool
 }
 
+func (a *anyFrame) setLost(n uint64) {
+	if a.xl {
+		a.x.LostBefore = n
+	} else {
+		a.f.LostBefore = n
+	}
+}
+
+func (a *anyFrame) lostBefore() uint64 {
+	if a.xl {
+		return a.x.LostBefore
+	}
+	return a.f.LostBefore
+}
+
 // deliverXL is deliver for a CAN XL frame.
-func (s *Subscription) deliverXL(x *XLFrame, rd *reader) {
+func (s *Subscription) deliverXL(x *XLFrame, tdrops uint64) {
 	if !s.xl || (s.noEcho && x.Echo) || !s.filters.MatchXL(x) {
 		return
 	}
 	s.received.Add(1)
-	if !enqueue(s, s.ach, anyFrame{x: x.Clone(), xl: true}, rd) { // the bus reader reuses x.Data
+	a := anyFrame{x: x.Clone(), xl: true} // the bus reader reuses x.Data
+	if !s.enqueueAny(&a, tdrops) {
 		s.received.Add(^uint64(0))
 		return
 	}
-	if s.bus.observe {
-		rd.add(report{kind: reportQueue, depth: len(s.ach), capacity: s.capacity})
-	}
+	s.queued(tdrops)
 }
 
-// enqueue queues v following the subscription's overflow policy. It
-// reports false when v was not queued. Drops are reported through rd.
-func enqueue[T any](s *Subscription, ch chan T, v T, rd *reader) bool {
-	switch s.overflow {
-	case Block:
+// enqueue queues v following the subscription's overflow policy, with its
+// LostBefore set. It reports false when v was not queued. It never waits.
+func (s *Subscription) enqueue(v *Frame, tdrops uint64) bool {
+	for {
+		v.LostBefore = s.lost(tdrops)
 		select {
-		case ch <- v:
-			return true
-		case <-s.done:
-		case <-s.bus.ctx.Done():
-		}
-		return false
-	case DropOldest:
-		for {
-			select {
-			case ch <- v:
-				return true
-			default:
-			}
-			select {
-			case <-ch:
-				s.drop(rd)
-			default:
-			}
-		}
-	default:
-		select {
-		case ch <- v:
+		case s.ch <- *v:
 			return true
 		default:
-			s.drop(rd)
+		}
+		if s.overflow != DropOldest {
+			s.drop()
 			return false
+		}
+		if old, ok := evict(s.ch); ok {
+			s.gap += old.LostBefore // lost before the frame dropped now
+			s.drop()
 		}
 	}
 }
 
-func (s *Subscription) drop(rd *reader) {
+// evict takes the oldest frame of a full queue. It reports false when the
+// subscriber took it meanwhile; there is room then.
+func evict[T any](ch chan T) (T, bool) {
+	select {
+	case v := <-ch:
+		return v, true
+	default:
+		var zero T
+		return zero, false
+	}
+}
+
+// enqueueAny is enqueue for a subscription opened WithXL.
+func (s *Subscription) enqueueAny(a *anyFrame, tdrops uint64) bool {
+	for {
+		a.setLost(s.lost(tdrops))
+		select {
+		case s.ach <- *a:
+			return true
+		default:
+		}
+		if s.overflow != DropOldest {
+			s.drop()
+			return false
+		}
+		if old, ok := evict(s.ach); ok {
+			s.gap += old.lostBefore()
+			s.drop()
+		}
+	}
+}
+
+// drop counts a frame this subscription lost.
+func (s *Subscription) drop() {
+	s.gap++
 	s.dropped.Add(1)
 	s.bus.dropped.Add(1)
 	if s.bus.observe {
-		rd.add(report{kind: reportDrop, reason: DropQueueFull, n: 1})
+		s.bus.push(observation{kind: reportDrop, reason: DropQueueFull, n: 1}, nil)
 	}
 }
 
@@ -854,6 +1037,8 @@ func (s *Subscription) Err() error {
 func (s *Subscription) Received() uint64 { return s.received.Load() }
 
 // Dropped returns the number of frames lost because the queue was full.
+// Each loss is also announced on the next frame queued
+// ([Frame.LostBefore]).
 func (s *Subscription) Dropped() uint64 { return s.dropped.Load() }
 
 // Close ends the subscription. Frames still queued can be read with

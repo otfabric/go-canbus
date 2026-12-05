@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-canbus"
+	"github.com/otfabric/go-canbus/internal/observe"
 )
 
 // PCI types (high nibble of the first PCI byte).
@@ -56,10 +56,15 @@ type Conn struct {
 	awaitFC atomic.Bool
 	// sem is held by the one Send in progress; a channel rather than a
 	// mutex so that a Send waiting for it follows its context and Close.
-	sem  chan struct{}
-	done chan struct{}
-	wg   sync.WaitGroup
-	once sync.Once
+	sem     chan struct{}
+	done    chan struct{}
+	rdone   chan struct{} // closed when the receiving goroutine has stopped
+	closing atomic.Bool
+	closed  chan struct{} // closed when Close has returned
+
+	obs       *observe.Lane[report] // nil when neither observe nor logs
+	abandoned atomic.Int64
+	rcall     *observe.Call // the receiving goroutine's sends through the bus
 
 	// Reception state, owned by the receiving goroutine and kept across
 	// the goroutines that run it (see run).
@@ -72,8 +77,6 @@ type Conn struct {
 	timer   *time.Timer      // N_Cr
 	crC     <-chan time.Time // timer.C while N_Cr runs
 	pend    pending          // the steps of the current frame still to take
-	reports []report         // the calls into Metrics and the logger still to make
-	next    int              // the next report to make
 	ended   bool             // the subscription ended and that was reported
 	observe bool             // Metrics are not NopMetrics
 	logs    bool             // a Logger is configured
@@ -94,17 +97,20 @@ type pending struct {
 type reportKind uint8
 
 const (
-	reportReceived  reportKind = iota + 1 // Metrics.OnMessageReceived
-	reportFailed                          // Metrics.OnError for "receive"
-	reportFailedLog                       // the log entry of a reception error
-	reportQueueFull                       // the log entry of a message lost to a full queue
-	reportFCNotSent                       // the log entry of a flow control that was not sent
-	reportFCStray                         // the log entry of an unexpected flow control
-	reportFCDropped                       // the log entry of flow controls lost to a full buffer
+	reportReceived      reportKind = iota + 1 // Metrics.OnMessageReceived
+	reportFailed                              // Metrics.OnError for "receive"
+	reportFailedLog                           // the log entry of a reception error
+	reportQueueFull                           // the log entry of a message lost to a full queue
+	reportFCNotSent                           // the log entry of a flow control that was not sent
+	reportFCStray                             // the log entry of an unexpected flow control
+	reportFCDropped                           // the log entry of flow controls lost to a full buffer
+	reportSent                                // Metrics.OnMessageSent
+	reportSendFailed                          // Metrics.OnError for "send"
+	reportSendFailedLog                       // the log entry of a failed send
 )
 
-// report is one call of the receiving goroutine into Metrics or the
-// logger.
+// report is one call into Metrics or the logger, made on the
+// connection's observation goroutine.
 type report struct {
 	kind   reportKind
 	size   int
@@ -133,33 +139,68 @@ func Dial(bus *canbus.Bus, cfg Config) (*Conn, error) {
 	}
 	c := &Conn{cfg: cfg, bus: bus, sub: sub, rx: make(chan result, cfg.QueueSize),
 		fc: make(chan flowControl, 64), sem: make(chan struct{}, 1), done: make(chan struct{}),
-		timer: time.NewTimer(time.Hour)}
+		rdone: make(chan struct{}), closed: make(chan struct{}), timer: time.NewTimer(time.Hour)}
 	c.timer.Stop()
 	_, nop := cfg.Metrics.(NopMetrics)
 	c.observe = !nop
 	_, quiet := cfg.Logger.Handler().(discard)
 	c.logs = !quiet
+	c.rcall = observe.NewCall(&c.abandoned)
+	if c.observe || c.logs {
+		c.obs = observe.NewLane(ObservationQueueSize, &c.abandoned, c.deliver)
+	}
 	if cfg.Addressing != Normal {
 		c.off = 1
 	}
-	c.wg.Add(1)
 	go c.run()
 	return c, nil
 }
 
-// Close stops the connection and waits for the goroutine that receives
-// its frames. Blocked Send and Receive calls return [canbus.ErrClosed].
-// Close is safe to call more than once and from multiple goroutines; a
-// call made while another one runs waits for it. A [Metrics] callback on
-// the receiving goroutine must not call it (it would wait for itself): it
-// starts it with "go conn.Close()".
+// Close stops the connection. It waits for the goroutine that receives
+// its frames, then delivers the observations still queued (calls into
+// [Metrics], log records), each at most until [CloseTimeout] after it
+// started: a send of that goroutine through the bus (its transport) or a
+// Metrics callback or log handler that has not returned by then is
+// abandoned (counted in [Conn.Stats] until it returns), and the
+// observations still queued are dropped and counted. Blocked Send and
+// Receive calls return [canbus.ErrClosed]. Close is safe to call more
+// than once and from multiple goroutines: a later call waits for the
+// first to finish (within the same bound) and returns nil. A callback may
+// call Close: that Close waits for the callback itself, so it returns at
+// the close timeout with the callback counted as abandoned.
 func (c *Conn) Close() error {
-	c.once.Do(func() {
-		close(c.done)
-		_ = c.sub.Close()
-		c.wg.Wait()
-	})
+	if !c.closing.CompareAndSwap(false, true) {
+		<-c.closed
+		return nil
+	}
+	defer close(c.closed)
+	deadline := time.Now().Add(CloseTimeout)
+	close(c.done)
+	_ = c.sub.Close()
+	t := time.NewTimer(time.Until(deadline))
+	select {
+	case <-c.rdone:
+	case <-t.C:
+		c.rcall.Abandon()
+	}
+	t.Stop()
+	if c.obs != nil {
+		c.obs.Close(deadline)
+	}
 	return nil
+}
+
+// Stats returns the connection's counters of observations dropped and of
+// calls into application code abandoned by Close.
+func (c *Conn) Stats() Stats {
+	var st Stats
+	if c.obs != nil {
+		st.ObservationsDropped = c.obs.Dropped()
+	}
+	if n := c.abandoned.Load(); n > 0 {
+		st.Abandoned = uint64(n)
+	}
+	return st
 }
 
 // Receive returns the next complete message, or a reception error
@@ -230,11 +271,11 @@ func (c *Conn) Send(ctx context.Context, payload []byte) error {
 	start := time.Now()
 	err := c.sendMessage(ctx, payload)
 	if err != nil {
-		c.cfg.Metrics.OnError("send", err)
-		c.cfg.Logger.Debug("isotp: send failed", "tx", uint32(c.cfg.TxID), "size", len(payload), "error", err)
+		c.metric(report{kind: reportSendFailed, err: err})
+		c.logEntry(report{kind: reportSendFailedLog, size: len(payload), err: err})
 		return err
 	}
-	c.cfg.Metrics.OnMessageSent(len(payload), time.Since(start))
+	c.metric(report{kind: reportSent, size: len(payload), d: time.Since(start)})
 	return nil
 }
 
@@ -390,22 +431,20 @@ func (c *Conn) waitFC(ctx context.Context) (flowControl, error) {
 	}
 }
 
-// run is the receiving goroutine. Code it calls may end it with
-// runtime.Goexit: a [Metrics] callback, the logger's handler, the bus's
-// Metrics while a flow control is sent. The connection then goes on on a
-// new goroutine, after that call: the reception state is in c, and every
-// call into such code is the last step marked before it is made. A panic
-// is not recovered here: Metrics and the logger are guarded where they
-// are called.
+// run is the receiving goroutine. It calls no application code but the
+// bus's transport, through the flow controls it sends, which may end it
+// with runtime.Goexit: the connection then goes on on a new goroutine,
+// after that call (the reception state is in c, and each step is marked
+// taken before it), unless Close abandoned it meanwhile.
 func (c *Conn) run() {
 	returned := false
 	defer func() {
-		if !returned {
+		if !returned && c.rcall.Leave() {
 			go c.run()
 			return
 		}
 		c.timer.Stop()
-		c.wg.Done()
+		close(c.rdone)
 	}()
 	c.receive()
 	returned = true
@@ -501,21 +540,12 @@ func (c *Conn) proceed() {
 	c.emit()
 }
 
-// emit makes the reports still to make, each marked made before its call.
-func (c *Conn) emit() {
-	if len(c.reports) == 0 {
-		return
-	}
-	for c.next < len(c.reports) {
-		r := c.reports[c.next]
-		c.next++
-		c.report(r)
-	}
-	clear(c.reports)
-	c.reports, c.next = c.reports[:0], 0
-}
+// emit is kept for the structure of the receiving goroutine: reports
+// are queued for the observation goroutine as they are made.
+func (c *Conn) emit() {}
 
-func (c *Conn) report(r report) {
+// deliver makes the call of r on the observation goroutine.
+func (c *Conn) deliver(r *report, _ []byte) {
 	switch r.kind {
 	case reportReceived:
 		c.cfg.Metrics.OnMessageReceived(r.size, r.d)
@@ -531,18 +561,24 @@ func (c *Conn) report(r report) {
 		c.cfg.Logger.Debug("isotp: unexpected flow control dropped", "rx", uint32(c.cfg.RxID), "status", r.status)
 	case reportFCDropped:
 		c.cfg.Logger.Warn("isotp: flow control frames dropped", "rx", uint32(c.cfg.RxID))
+	case reportSent:
+		c.cfg.Metrics.OnMessageSent(r.size, r.d)
+	case reportSendFailed:
+		c.cfg.Metrics.OnError("send", r.err)
+	case reportSendFailedLog:
+		c.cfg.Logger.Debug("isotp: send failed", "tx", uint32(c.cfg.TxID), "size", r.size, "error", r.err)
 	}
 }
 
 func (c *Conn) metric(r report) {
 	if c.observe {
-		c.reports = append(c.reports, r)
+		c.obs.Push(r, nil)
 	}
 }
 
 func (c *Conn) logEntry(r report) {
 	if c.logs {
-		c.reports = append(c.reports, r)
+		c.obs.Push(r, nil)
 	}
 }
 
@@ -572,7 +608,14 @@ func (c *Conn) sendFC(status byte) {
 	st, _ := encodeSTmin(c.cfg.STmin)
 	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.TimeoutBs)
 	defer cancel()
-	if err := c.send(ctx, []byte{0x30 | status, c.cfg.BlockSize, st}); err != nil {
+	if !c.rcall.Enter() {
+		return // Close gave up on this goroutine
+	}
+	err := c.send(ctx, []byte{0x30 | status, c.cfg.BlockSize, st})
+	if !c.rcall.Leave() {
+		return
+	}
+	if err != nil {
 		c.logEntry(report{kind: reportFCNotSent, err: err})
 	}
 }
