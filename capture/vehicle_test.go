@@ -41,8 +41,11 @@ func vehicleManifest(t *testing.T) *corpus.Manifest {
 	return m
 }
 
-// raceLines is how many lines of each log a -race build checks.
-const raceLines = 20000
+// raceLines is how many lines of each log a -race build checks. The
+// package runs under go test's -timeout=120s in CI's race job, where
+// 20000 lines took 67 s to over 120 s on hosted runners (the format
+// conversions most of it); the whole corpus runs without -race.
+const raceLines = 5000
 
 // corpusLog returns a committed log's path and frames and bytes: the whole
 // log, or its first raceLines lines (in a temporary file) in a -race build.
