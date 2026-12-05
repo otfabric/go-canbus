@@ -209,3 +209,31 @@ func TestConcurrentReceiveTakesEachFrameOnce(t *testing.T) {
 		t.Errorf("taken %d, Dropped %d, announced %d; want taken+Dropped %d and announced = Dropped", taken, s.Dropped(), announced, frames)
 	}
 }
+
+// TestTryReceiveKeepsLossOfSkippedFrames: on a subscription opened
+// WithXL, TryReceive skips CAN XL frames; a loss announced on one moves to
+// the next CAN or CAN FD frame it returns, also across a TryReceive that
+// found only CAN XL frames.
+func TestTryReceiveKeepsLossOfSkippedFrames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newXLScript()
+		b, err := canbus.NewBus(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		s, _ := b.Subscribe(canbus.WithXL(), canbus.WithQueueSize(2)) // DropOldest
+		tr.frame(1, false)
+		tr.frame(2, true)
+		tr.frame(3, true) // discards frame 1
+		synctest.Wait()
+		if f, ok := s.TryReceive(); ok {
+			t.Fatalf("TryReceive returned frame %d; only CAN XL frames were queued", f.ID)
+		}
+		tr.frame(4, false)
+		synctest.Wait()
+		if f, ok := s.TryReceive(); !ok || f.ID != 4 || f.LostBefore != 1 || s.Dropped() != 1 {
+			t.Errorf("frame %d announcing %d (%v), Dropped %d; want 4 announcing 1", f.ID, f.LostBefore, ok, s.Dropped())
+		}
+	})
+}

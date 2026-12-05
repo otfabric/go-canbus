@@ -191,3 +191,62 @@ func TestResumeFinishesExpiry(t *testing.T) {
 		}
 	})
 }
+
+// TestReceiveTakesFramesQueuedAtTheEnd: frames still queued when the bus
+// ended are handled before the end is reported, by the end of the bus or,
+// when an N_Cr expiry is resumed, by the expiry first (a frame queued
+// before the expiry arrived in time). The connection's goroutine has
+// ended; receive runs on the test's goroutine on a subscription of a bus
+// that ended with two single frames queued and no wake-up left, so the
+// end of the bus is the only ready case.
+func TestReceiveTakesFramesQueuedAtTheEnd(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		t.Run(map[bool]string{false: "end", true: "expiry"}[resume], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _, closeAll := bubbleConn(t, Config{})
+				closeAll()
+				for len(c.rx) > 0 {
+					<-c.rx
+				}
+				vb := virtual.New(virtual.Config{})
+				port, _ := vb.Open(virtual.WithFD())
+				peer, _ := vb.Open(virtual.WithFD())
+				bus, err := canbus.NewBus(port)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sub, _ := bus.Subscribe()
+				peerSendHex(t, peer, "0100")
+				peerSendHex(t, peer, "0101")
+				synctest.Wait()
+				_ = bus.Close()
+				_ = vb.Close()
+				select { // the wake-up for the frames queued
+				case <-sub.Ready():
+				default:
+				}
+				c.sub, c.done, c.ended, c.rxOn, c.crC = sub, make(chan struct{}), false, resume, nil
+				c.receive()
+				var got []string
+				for len(c.rx) > 0 {
+					r := <-c.rx
+					switch {
+					case r.err == nil:
+						got = append(got, hex.EncodeToString(r.data))
+					case errors.Is(r.err, canbus.ErrClosed):
+						got = append(got, "closed")
+					default:
+						got = append(got, r.err.Error())
+					}
+				}
+				want := []string{"00", "01", "closed"}
+				if resume {
+					want = append([]string{ErrInterrupted.Error()}, want...)
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("results %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
