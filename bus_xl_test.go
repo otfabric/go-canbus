@@ -86,7 +86,7 @@ func TestBusXL(t *testing.T) {
 	if _, err := classic.ReceiveXL(ctx); !errors.Is(err, canbus.ErrUnsupported) {
 		t.Fatalf("ReceiveXL without WithXL: %v", err)
 	}
-	if classic.Frames() == nil || all.Frames() != nil {
+	if classic.Frames() == nil || all.Frames() != nil { //nolint:staticcheck // SA1019: the deprecated Frames is under test
 		t.Fatal("Frames channels")
 	}
 	waitFor(t, func() bool { return b.Stats().RxFrames == 4 })

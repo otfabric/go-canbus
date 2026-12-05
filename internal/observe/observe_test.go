@@ -3,6 +3,7 @@
 package observe
 
 import (
+	"errors"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -200,25 +201,41 @@ func TestLaneCloseDrains(t *testing.T) {
 
 // TestRun: a call that returns in time gives its result; one that does
 // not is abandoned and counted until it returns; one that ends its
-// goroutine gives the exited value.
+// goroutine gives the exited value; one that panics gives a PanicError,
+// in time or after it was abandoned, and the process goes on.
 func TestRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var gauge Abandonment
-		if v, ok := Run(&gauge, time.Now().Add(time.Second), -1, func() int { return 7 }); !ok || v != 7 {
-			t.Fatalf("in time: %d %v", v, ok)
+		errExited, errSeven := errors.New("exited"), errors.New("seven")
+		if v, ok := Run(&gauge, time.Now().Add(time.Second), errExited, func() error { return errSeven }); !ok || v != errSeven {
+			t.Fatalf("in time: %v %v", v, ok)
 		}
-		if v, ok := Run(&gauge, time.Now().Add(time.Second), -1, func() int { runtime.Goexit(); return 0 }); !ok || v != -1 {
-			t.Fatalf("Goexit: %d %v", v, ok)
+		if v, ok := Run(&gauge, time.Now().Add(time.Second), errExited, func() error { runtime.Goexit(); return nil }); !ok || v != errExited {
+			t.Fatalf("Goexit: %v %v", v, ok)
+		}
+		v, ok := Run(&gauge, time.Now().Add(time.Second), errExited, func() error { panic("run panics") })
+		var pe *PanicError
+		if !ok || !errors.As(v, &pe) || pe.Value != "run panics" || v.Error() != "panic: run panics" {
+			t.Fatalf("panic: %v %v", v, ok)
 		}
 		release := make(chan struct{})
 		start := time.Now()
-		if _, ok := Run(&gauge, start.Add(time.Second), -1, func() int { <-release; return 1 }); ok || time.Since(start) != time.Second || gauge.Now() != 1 {
+		if _, ok := Run(&gauge, start.Add(time.Second), errExited, func() error { <-release; return nil }); ok || time.Since(start) != time.Second || gauge.Now() != 1 {
 			t.Fatalf("abandoned: %v, gauge %d", ok, gauge.Now())
 		}
 		close(release)
 		synctest.Wait()
 		if gauge.Now() != 0 || gauge.Total() != 1 {
 			t.Fatalf("after it returned: gauge %d, total %d", gauge.Now(), gauge.Total())
+		}
+		release = make(chan struct{})
+		if _, ok := Run(&gauge, time.Now().Add(time.Second), errExited, func() error { <-release; panic("late panic") }); ok || gauge.Now() != 1 {
+			t.Fatalf("abandoned, then panics: %v, gauge %d", ok, gauge.Now())
+		}
+		close(release)
+		synctest.Wait()
+		if gauge.Now() != 0 || gauge.Total() != 2 {
+			t.Fatalf("after the abandoned call panicked: gauge %d, total %d", gauge.Now(), gauge.Total())
 		}
 	})
 }
@@ -228,11 +245,12 @@ func TestRun(t *testing.T) {
 func TestRunReturnsAtDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var gauge Abandonment
+		errThree := errors.New("three")
 		release := make(chan struct{})
 		testHookBeforeAbandon = func() { close(release); synctest.Wait() }
 		defer func() { testHookBeforeAbandon = nil }()
-		if v, ok := Run(&gauge, time.Now().Add(time.Second), -1, func() int { <-release; return 3 }); !ok || v != 3 || gauge.Now() != 0 {
-			t.Fatalf("%d %v, gauge %d", v, ok, gauge.Now())
+		if v, ok := Run(&gauge, time.Now().Add(time.Second), nil, func() error { <-release; return errThree }); !ok || v != errThree || gauge.Now() != 0 {
+			t.Fatalf("%v %v, gauge %d", v, ok, gauge.Now())
 		}
 	})
 }

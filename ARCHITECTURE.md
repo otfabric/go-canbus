@@ -101,9 +101,14 @@ waits for a subscriber: a frame that does not fit is lost for that
 subscription, counted, and announced on the frame that follows it
 (`Frame.LostBefore`). Under drop oldest the reader discards the head of
 the queue, which the queued frames cannot record: it keeps the count, and
-the receive methods add it to the frame they take next, under a mutex
-that orders the discard with the take; a frame read from `Frames()`
-carries it on the next frame queued instead. `Bus.Send` is safe for concurrent use. Subscriptions may be added
+the receive methods and `TryReceive` add it to the frame they take next,
+under a mutex that orders the reader's queueing and discards with the
+take. `Ready()` has a value when a frame may be queued; a take that
+leaves frames queued gives it another, so every waiting receiver is woken
+while frames remain. A consumer of the deprecated `Frames()` channel
+reads the queue without that mutex: once it was called, a full queue is
+discarded whole, so the next frame queued, the next one read, announces
+the loss. `Bus.Send` is safe for concurrent use. Subscriptions may be added
 and closed at any time; closing the Bus closes all subscriptions and the
 Transport. Ownership: the Bus owns its Transport after `NewBus`.
 
@@ -139,12 +144,18 @@ and `Drops`, and the methods of the error `Receive` returns, which the
 reader inspects with `errors.Is`. It records the reader as inside that
 code from before the call until the error is classified: after a
 `runtime.Goexit` there a new reader goroutine goes on (a failed receive);
-after a panic the reader recovers it, counts a failed receive and ends
-the bus with an error naming the panic. `Close` is bounded
-(`WithCloseTimeout`, at most `MaxCloseTimeout`): a transport call,
-callback or log handler that has not returned by then is abandoned and
-counted, in `Stats().Abandoned` until it returns and in
-`Stats().AbandonedTotal` for good. `isotp.Conn` has its own observation
+after a panic the reader recovers it, counts a failed receive, moves
+the state to `StateDown` and ends the bus with an error naming the
+panic. `Close` runs the transport's `Close` on a goroutine of its own
+(`observe.Run`), which recovers a panic there and returns it as `Close`'s
+error. Every library goroutine that runs application code follows one
+rule: recover, count, report, release (also slcan's reader and closing
+write, and the isotp receiving goroutine's flow controls). `Close` is
+bounded (`WithCloseTimeout`, at most `MaxCloseTimeout`), and each step
+after the transport's `Close` gets at least a grace of 50 ms
+(`observe.Grace`): a transport call, callback or log handler that has
+not returned by then is abandoned and counted, in `Stats().Abandoned`
+until it returns and in `Stats().AbandonedTotal` for good. `isotp.Conn` has its own observation
 goroutine and bounded `Close`
 ([OBSERVABILITY.md](OBSERVABILITY.md#the-callback-contract)).
 

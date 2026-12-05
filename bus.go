@@ -154,8 +154,9 @@ func WithObservationQueueSize(n int) Option {
 
 // WithCloseTimeout bounds [Bus.Close] (default [DefaultCloseTimeout]): how
 // long it waits for the transport's Close, for the reader and for the
-// observations still queued. d must be positive and at most
-// [MaxCloseTimeout].
+// observations still queued; the reader and the observations each get at
+// least a grace of 50 ms after the transport's Close. d must be positive
+// and at most [MaxCloseTimeout].
 func WithCloseTimeout(d time.Duration) Option {
 	return func(b *Bus) error {
 		if d <= 0 || d > MaxCloseTimeout {
@@ -346,15 +347,18 @@ func (b *Bus) Done() <-chan struct{} { return b.done }
 
 // Close stops the reader, closes every subscription and the transport,
 // and delivers the observations still queued. It waits for each at most
-// until the close timeout ([WithCloseTimeout]) after it started: a
-// transport's Close or Receive (a method of the error Receive returned
-// included), or a [Metrics] callback or log handler, that has not returned
-// by then is abandoned (counted in [Stats].Abandoned until it returns and
-// in [Stats].AbandonedTotal; nothing the bus does depends on its result),
-// and the observations still queued are dropped and counted.
+// until the close timeout ([WithCloseTimeout]) after it started, and gives
+// the reader and the observations each at least a grace of 50 ms after
+// the transport's Close, so Close returns at most 100 ms after the close
+// timeout. A transport's Close or Receive (a method of the error Receive
+// returned included), or a [Metrics] callback or log handler, that has not
+// returned by then is abandoned (counted in [Stats].Abandoned until it
+// returns and in [Stats].AbandonedTotal; nothing the bus does depends on
+// its result), and the observations still queued are dropped and counted.
 //
-// Close returns the error of the transport's Close, or an error wrapping
-// [ErrTimeout] when that Close did not return in time. Close is safe to
+// Close returns the error of the transport's Close, an error naming the
+// panic when that Close panicked (recovered, and logged), or an error
+// wrapping [ErrTimeout] when it did not return in time. Close is safe to
 // call more than once and from multiple goroutines: a later call waits
 // for the first to finish (within the same bound) and returns nil. Blocked
 // Send calls and the blocked Receive calls of the subscriptions return
@@ -376,7 +380,8 @@ func (b *Bus) Close() error {
 	b.cancel()
 	err := b.closeTransport(deadline)
 	b.startOnce.Do(func() { close(b.done) }) // a deferred reader that never started
-	t := time.NewTimer(time.Until(deadline))
+	step, _ := observe.StepDeadline(deadline)
+	t := time.NewTimer(time.Until(step))
 	select {
 	case <-b.done:
 	case <-t.C:
@@ -386,17 +391,24 @@ func (b *Bus) Close() error {
 	b.closeSubs()
 	b.setState(StateClosed)
 	if b.obs != nil {
-		b.obs.Close(deadline)
+		step, _ = observe.StepDeadline(deadline)
+		b.obs.Close(step)
 	}
 	return err
 }
 
 // closeTransport closes the transport on a goroutine of its own and waits
-// for it until deadline.
+// for it until deadline. A panic there is recovered, logged and returned.
 func (b *Bus) closeTransport(deadline time.Time) error {
 	err, ok := observe.Run(&b.abandoned, deadline, errTransportExited, b.t.Close)
 	if !ok {
 		return fmt.Errorf("%w: the transport's Close did not return within %v", ErrTimeout, b.closeTimeout)
+	}
+	if pe, isPanic := err.(*observe.PanicError); isPanic {
+		pe.Op = "canbus: the transport's Close"
+		if b.logs {
+			b.push(observation{kind: reportCloseLog, err: pe}, nil)
+		}
 	}
 	return err
 }
@@ -465,6 +477,7 @@ func (e *transportPanic) Error() string {
 func (b *Bus) transportPanicked(p any) {
 	err := &transportPanic{value: p}
 	b.rxFailures.Add(1)
+	b.setState(StateDown)
 	if b.observe {
 		b.push(observation{kind: reportError, op: "receive", err: err}, nil)
 	}
@@ -508,6 +521,7 @@ const (
 	reportDropLog                           // the log entry of a transport's drops
 	reportError                             // Metrics.OnError
 	reportErrorLog                          // the log entry of a failed receive
+	reportCloseLog                          // the log entry of a transport's Close that panicked
 	reportState                             // Metrics.OnStateChange
 	reportStateLog                          // the log entry of a state change
 	reportFrame                             // Metrics.OnFrameReceived
@@ -546,6 +560,8 @@ func (b *Bus) deliverObservation(o *observation, payload []byte) {
 		b.metrics.OnError(b.iface, o.op, o.err)
 	case reportErrorLog:
 		b.log.Warn("canbus: receive failed", "interface", b.iface, "error", o.err)
+	case reportCloseLog:
+		b.log.Error("canbus: close failed", "interface", b.iface, "error", o.err)
 	case reportState:
 		b.metrics.OnStateChange(b.iface, o.from, o.to)
 	case reportStateLog:
@@ -766,8 +782,8 @@ func WithFilters(fs FilterSet) SubscribeOption {
 // WithXL makes the subscription receive CAN XL frames too: CAN, CAN FD
 // and CAN XL frames share its queue in arrival order and are read with
 // [Subscription.ReceiveAny] ([Subscription.Receive] and
-// [Subscription.ReceiveXL] skip the other kind; [Subscription.Frames] is
-// nil). The subscription's filters select CAN XL frames as Linux's
+// [Subscription.ReceiveXL] skip the other kind, as does
+// [Subscription.TryReceive]; [Subscription.Frames] is nil). The subscription's filters select CAN XL frames as Linux's
 // CAN_RAW_FILTER does ([FilterSet.MatchXL]). Without it, CAN XL frames are
 // not delivered, as to a SocketCAN socket without CAN_RAW_XL_FRAMES.
 func WithXL() SubscribeOption {
@@ -841,8 +857,8 @@ func (b *Bus) unsubscribe(s *Subscription) {
 // that does not fit is lost for this subscription (see [Overflow]),
 // counted in [Subscription.Dropped], and the next frame it delivers says
 // how many were lost before it ([Frame.LostBefore],
-// [XLFrame.LostBefore]). Its receive methods and Frames may be used from
-// one goroutine at a time; Close and the counters from any.
+// [XLFrame.LostBefore]). Its methods may be used from several
+// goroutines; each frame goes to one receiver.
 type Subscription struct {
 	bus      *Bus
 	filters  FilterSet
@@ -860,39 +876,42 @@ type Subscription struct {
 	received atomic.Uint64
 	dropped  atomic.Uint64
 
-	// The reader's: the frames lost since the last frame queued, and the
+	// Under qmu: the frames lost since the last frame queued, and the
 	// transport's drop total when it was queued.
 	gap, seen uint64
 
 	// Under DropOldest the reader discards the head of the queue, so the
 	// loss precedes the frame the consumer takes next, which is already
-	// queued: the receive methods add it when they take that frame. qmu
-	// orders a discard with a take.
+	// queued: the receive methods and TryReceive add it when they take
+	// that frame. Once Frames was called the consumer reads the queue
+	// directly, so the reader discards the whole queue instead and the
+	// next frame queued, the next one read, announces the loss. qmu orders
+	// the reader's queueing and discards with a take and with Frames.
 	qmu     sync.Mutex
 	pending uint64        // under qmu: discarded since the consumer's last take
-	raw     atomic.Bool   // Frames was called: the reader announces discards itself
-	carry   atomic.Uint64 // pending handed to the reader when Frames is first called
-	ready   chan struct{} // a frame was queued: wakes a waiting receive
+	raw     atomic.Bool   // Frames was called (set under qmu)
+	ready   chan struct{} // a frame was queued: wakes a waiting receive (Ready)
 }
 
 // lost returns the LostBefore of the next frame queued when the
 // transport's drop total is tdrops.
 func (s *Subscription) lost(tdrops uint64) uint64 {
-	if s.carry.Load() != 0 {
-		s.gap += s.carry.Swap(0)
-	}
 	return s.gap + (tdrops - s.seen)
 }
 
 // queued records that a frame was queued.
-func (s *Subscription) queued(tdrops uint64) {
-	s.gap, s.seen = 0, tdrops
+func (s *Subscription) queued() {
+	s.signal()
+	if s.bus.observe {
+		s.bus.push(observation{kind: reportQueue, depth: len(s.ch) + len(s.ach), capacity: s.capacity}, nil)
+	}
+}
+
+// signal makes Ready ready, unless it is already.
+func (s *Subscription) signal() {
 	select {
 	case s.ready <- struct{}{}:
 	default:
-	}
-	if s.bus.observe {
-		s.bus.push(observation{kind: reportQueue, depth: len(s.ch) + len(s.ach), capacity: s.capacity}, nil)
 	}
 }
 
@@ -919,7 +938,7 @@ func (s *Subscription) deliver(f *Frame, tdrops uint64) {
 		s.received.Add(^uint64(0))
 		return
 	}
-	s.queued(tdrops)
+	s.queued()
 }
 
 // anyFrame is a queued frame of a subscription opened WithXL: f, or the
@@ -956,16 +975,19 @@ func (s *Subscription) deliverXL(x *XLFrame, tdrops uint64) {
 		s.received.Add(^uint64(0))
 		return
 	}
-	s.queued(tdrops)
+	s.queued()
 }
 
 // enqueue queues v following the subscription's overflow policy, with its
 // LostBefore set. It reports false when v was not queued. It never waits.
 func (s *Subscription) enqueue(v *Frame, tdrops uint64) bool {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
 	for {
 		v.LostBefore = s.lost(tdrops)
 		select {
 		case s.ch <- *v:
+			s.gap, s.seen = 0, tdrops
 			return true
 		default:
 		}
@@ -977,39 +999,42 @@ func (s *Subscription) enqueue(v *Frame, tdrops uint64) bool {
 	}
 }
 
-// evictOldest discards the oldest frame of a full queue, unless the
-// subscriber took it meanwhile (there is room then). The frame and the
-// losses it carried precede the frame now at the head: they are added to
-// it when a receive method takes it, or, once Frames was called, to the
-// next frame queued.
+// evictOldest discards the oldest frame of a full queue (under qmu),
+// unless the subscriber took it meanwhile (there is room then). The frame
+// and the losses it carried precede the frame now at the head: a receive
+// method or TryReceive adds them when it takes that frame. Once Frames was
+// called the consumer reads the queue directly, so a queued frame cannot
+// carry them: evictOldest then discards the whole queue, and the next
+// frame queued, which is then the next one read, announces every frame
+// discarded and the losses they carried.
 func evictOldest[T any](s *Subscription, ch chan T, lostBefore func(T) uint64) {
-	s.qmu.Lock()
-	var old T
-	ok := true
-	select {
-	case old = <-ch:
-	default:
-		ok = false
-	}
-	if ok {
-		if s.raw.Load() {
-			s.gap += 1 + lostBefore(old)
-		} else {
+	raw := s.raw.Load()
+	n := uint64(0)
+	for {
+		select {
+		case old := <-ch:
+			n++
+			if raw {
+				s.gap += 1 + lostBefore(old)
+				continue
+			}
 			s.pending += 1 + lostBefore(old)
+		default:
 		}
+		break
 	}
-	s.qmu.Unlock()
-	if ok {
-		s.countDrop()
-	}
+	s.countDrops(n)
 }
 
 // enqueueAny is enqueue for a subscription opened WithXL.
 func (s *Subscription) enqueueAny(a *anyFrame, tdrops uint64) bool {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
 	for {
 		a.setLost(s.lost(tdrops))
 		select {
 		case s.ach <- *a:
+			s.gap, s.seen = 0, tdrops
 			return true
 		default:
 		}
@@ -1025,15 +1050,19 @@ func (s *Subscription) enqueueAny(a *anyFrame, tdrops uint64) bool {
 // queued.
 func (s *Subscription) drop() {
 	s.gap++
-	s.countDrop()
+	s.countDrops(1)
 }
 
-// countDrop counts a frame this subscription lost.
-func (s *Subscription) countDrop() {
-	s.dropped.Add(1)
-	s.bus.dropped.Add(1)
+// countDrops counts n frames this subscription lost, each in the
+// cumulative totals ([Subscription.Dropped], [Stats].Dropped).
+func (s *Subscription) countDrops(n uint64) {
+	if n == 0 {
+		return
+	}
+	s.dropped.Add(n)
+	s.bus.dropped.Add(n)
 	if s.bus.observe {
-		s.bus.push(observation{kind: reportDrop, reason: DropQueueFull, n: 1}, nil)
+		s.bus.push(observation{kind: reportDrop, reason: DropQueueFull, n: n}, nil)
 	}
 }
 
@@ -1048,12 +1077,19 @@ func take[T any](s *Subscription, ch chan T, addLost func(T, uint64) T) (T, bool
 			v = addLost(v, s.pending)
 			s.pending = 0
 		}
+		if len(ch) > 0 {
+			s.signal() // more is queued: wake another waiting receive
+		}
 		return v, true
 	default:
 		var zero T
 		return zero, false
 	}
 }
+
+// testHookEmptyTake, when set, runs in receive after a take found the
+// queue empty and before receive looks at the end of the subscription.
+var testHookEmptyTake func()
 
 // receive takes the next value of a queue, like [Subscription.Receive].
 func receive[T any](ctx context.Context, s *Subscription, ch chan T, addLost func(T, uint64) T) (T, error) {
@@ -1062,8 +1098,16 @@ func receive[T any](ctx context.Context, s *Subscription, ch chan T, addLost fun
 		if v, ok := take(s, ch, addLost); ok {
 			return v, nil
 		}
+		if testHookEmptyTake != nil {
+			testHookEmptyTake()
+		}
 		select {
-		case <-s.done: // ended, and nothing is left in the queue
+		case <-s.done:
+			// Ended. The reader may have queued a last frame after the
+			// take above and before it ended the subscription.
+			if v, ok := take(s, ch, addLost); ok {
+				return v, nil
+			}
 			return zero, s.Err()
 		default:
 		}
@@ -1085,34 +1129,63 @@ func addLostFrame(f Frame, n uint64) Frame { f.LostBefore += n; return f }
 
 func addLostAny(a anyFrame, n uint64) anyFrame { a.setLost(a.lostBefore() + n); return a }
 
+// keepLost keeps n frames lost before a value a receive method skipped,
+// for the next value taken, when the receive ended without a value.
+func (s *Subscription) keepLost(n uint64) {
+	if n == 0 {
+		return
+	}
+	s.qmu.Lock()
+	s.pending += n // take adds it to the next value, also once Frames was called
+	s.qmu.Unlock()
+}
+
 // Receive returns the next frame. It returns the context's error when ctx
 // ends first, and, once the queue is empty, [ErrClosed] after Close or
 // the error that stopped the bus. On a subscription opened [WithXL] it
-// skips CAN XL frames: use [Subscription.ReceiveAny].
+// skips CAN XL frames (use [Subscription.ReceiveAny]); the frame it
+// returns then counts in LostBefore the frames of both kinds lost before
+// it, those announced on the frames it skipped included.
 func (s *Subscription) Receive(ctx context.Context) (Frame, error) {
 	if !s.xl {
 		return receive(ctx, s, s.ch, addLostFrame)
 	}
+	var skipped uint64 // lost before the CAN XL frames skipped
 	for {
 		a, err := receive(ctx, s, s.ach, addLostAny)
-		if err != nil || !a.xl {
+		if err != nil {
+			s.keepLost(skipped)
 			return a.f, err
 		}
+		if !a.xl {
+			a.f.LostBefore += skipped
+			return a.f, nil
+		}
+		skipped += a.x.LostBefore
 	}
 }
 
 // ReceiveXL returns the next CAN XL frame of a subscription opened
-// [WithXL], like [Subscription.Receive], skipping CAN and CAN FD frames.
-// Without WithXL it returns [ErrUnsupported].
+// [WithXL], like [Subscription.Receive], skipping CAN and CAN FD frames;
+// the frame it returns counts in LostBefore the frames of both kinds lost
+// before it, those announced on the frames it skipped included. Without
+// WithXL it returns [ErrUnsupported].
 func (s *Subscription) ReceiveXL(ctx context.Context) (XLFrame, error) {
 	if !s.xl {
 		return XLFrame{}, fmt.Errorf("%w: subscription opened without WithXL", ErrUnsupported)
 	}
+	var skipped uint64 // lost before the CAN and CAN FD frames skipped
 	for {
 		a, err := receive(ctx, s, s.ach, addLostAny)
-		if err != nil || a.xl {
+		if err != nil {
+			s.keepLost(skipped)
 			return a.x, err
 		}
+		if a.xl {
+			a.x.LostBefore += skipped
+			return a.x, nil
+		}
+		skipped += a.f.LostBefore
 	}
 }
 
@@ -1137,27 +1210,111 @@ func (s *Subscription) ReceiveAny(ctx context.Context, f *Frame, x *XLFrame) (xl
 	return a.xl, nil
 }
 
+// Ready returns a channel that has a value when a frame may be queued,
+// for use in select statements together with [Subscription.Done]: after
+// a value from Ready, call [Subscription.TryReceive] until it reports
+// false. A value may come with nothing queued (another receive took the
+// frame); none is lost while frames are queued. The channel is never
+// closed: once Done is closed, TryReceive returns what is still queued.
+func (s *Subscription) Ready() <-chan struct{} { return s.ready }
+
+// TryReceive returns the next frame, if one is queued, without waiting.
+// It announces losses as the receive methods do: [Frame.LostBefore]
+// counts the frames lost just before the frame it returns, under
+// [DropOldest] those discarded from the queue included. On a
+// subscription opened [WithXL] it skips CAN XL frames, as
+// [Subscription.Receive] does. It may be called from several goroutines;
+// each frame goes to one of them.
+//
+// It replaces Frames in a select loop:
+//
+//	for {
+//		select {
+//		case <-sub.Ready():
+//			for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+//				handle(f) // f.LostBefore: frames lost just before f
+//			}
+//		case <-sub.Done():
+//			for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+//				handle(f)
+//			}
+//			return sub.Err()
+//		case <-ctx.Done():
+//			return ctx.Err()
+//		}
+//	}
+func (s *Subscription) TryReceive() (Frame, bool) {
+	if !s.xl {
+		return take(s, s.ch, addLostFrame)
+	}
+	var skipped uint64 // lost before the CAN XL frames skipped
+	for {
+		a, ok := take(s, s.ach, addLostAny)
+		if !ok {
+			s.keepLost(skipped)
+			return Frame{}, false
+		}
+		if !a.xl {
+			a.f.LostBefore += skipped
+			return a.f, true
+		}
+		skipped += a.x.LostBefore
+	}
+}
+
 // Frames returns the queue as a channel, for use in select statements
 // together with [Subscription.Done]. The channel is never closed. A
-// subscription opened [WithXL] has none (nil): use
-// [Subscription.ReceiveAny].
+// subscription opened [WithXL] has none (nil).
 //
-// A frame read from the channel is the frame as queued: under
-// [DropOldest], once Frames was called, the frames discarded to make
-// room are announced on the next frame queued after them, which can be a
-// later frame than the one that follows them. The receive methods
-// announce them on the frame that follows them.
+// Under [DropOldest], once Frames was called, a full queue discards all
+// its frames, not only the oldest: a frame in the channel cannot be
+// changed to announce a loss before it, so the next frame queued, which
+// is the next one read, announces every frame discarded
+// ([Frame.LostBefore]); each is counted ([Subscription.Dropped],
+// [Stats].Dropped). Frames lost before Frames was first called are
+// announced on the frame then at the head.
+//
+// Deprecated: use [Subscription.Ready] and [Subscription.TryReceive],
+// which keep the newest frames of a full queue under DropOldest and
+// announce each loss on the frame that follows it.
 func (s *Subscription) Frames() <-chan Frame {
 	if !s.raw.Load() {
 		s.qmu.Lock()
 		if !s.raw.Load() {
-			s.raw.Store(true)
-			s.carry.Add(s.pending)
-			s.pending = 0
+			s.rawLocked()
 		}
 		s.qmu.Unlock()
 	}
 	return s.ch
+}
+
+// rawLocked switches the subscription to Frames (under qmu). The losses
+// a receive method would have added to the head of the queue are added
+// to it now: the queue is taken out and put back, its head carrying them
+// (the reader waits for qmu, and the queue was full at most).
+func (s *Subscription) rawLocked() {
+	if s.pending > 0 && s.ch != nil {
+		q := make([]Frame, 0, len(s.ch))
+	drain:
+		for {
+			select {
+			case f := <-s.ch:
+				q = append(q, f)
+			default:
+				break drain
+			}
+		}
+		if len(q) > 0 {
+			q[0].LostBefore += s.pending
+		} else {
+			s.gap += s.pending // the next frame queued announces them
+		}
+		s.pending = 0
+		for _, f := range q {
+			s.ch <- f
+		}
+	}
+	s.raw.Store(true)
 }
 
 // Done returns a channel closed when the subscription ends.
@@ -1179,8 +1336,8 @@ func (s *Subscription) Received() uint64 { return s.received.Load() }
 func (s *Subscription) Dropped() uint64 { return s.dropped.Load() }
 
 // Close ends the subscription. Frames still queued can be read with
-// Receive until it returns [ErrClosed]; a Receive that waits returns it at
-// once. Close is safe to call more than once and from multiple goroutines.
+// Receive until it returns [ErrClosed], or with TryReceive until it
+// reports false; a Receive that waits returns it at once. Close is safe to call more than once and from multiple goroutines.
 func (s *Subscription) Close() error {
 	s.bus.unsubscribe(s)
 	s.end(ErrClosed)

@@ -85,9 +85,11 @@ type XLFrame struct {
 	// the subscription's filters would not have selected and may have
 	// arrived just before or after this frame. Under [DropOldest] the
 	// receive methods announce the frames discarded on the frame that
-	// follows them; a frame read from [Subscription.Frames] carries them
-	// on the next frame queued after them. Zero means no loss was seen.
-	// It is ignored when sending.
+	// follows them. On a subscription opened
+	// [WithXL] it counts the lost frames of both kinds (CAN and CAN FD,
+	// and CAN XL), also when read with [Subscription.Receive] or
+	// [Subscription.ReceiveXL], which skip the other kind. Zero means no
+	// loss was seen. It is ignored when sending.
 	LostBefore uint64
 }
 

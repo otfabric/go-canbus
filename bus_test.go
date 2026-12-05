@@ -86,10 +86,8 @@ func TestBusFanOutAndFilters(t *testing.T) {
 	if only.Received() != 1 || all.Received() != 2 {
 		t.Errorf("received counters %d %d", only.Received(), all.Received())
 	}
-	select {
-	case f := <-only.Frames():
+	if f, ok := only.TryReceive(); ok {
 		t.Fatalf("unexpected %v", f)
-	default:
 	}
 	st := a.Stats()
 	if st.TxFrames != 2 || st.TxBytes != 2 {
@@ -491,10 +489,13 @@ func TestRepeatedErrorStateReportedOnce(t *testing.T) {
 	}
 	// The frames are handled in order: active means both warnings were.
 	waitFor(t, func() bool { return b.Stats().RxErrors == 3 && b.State() == canbus.StateActive })
+	// The observations arrive in order but after State changed: wait for
+	// the change back to active (the first change, from unknown, is also
+	// to active).
 	waitFor(t, func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		return len(m.states) > 0 && strings.HasSuffix(m.states[len(m.states)-1], ">active")
+		return len(m.states) > 0 && m.states[len(m.states)-1] == "warning>active"
 	})
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -145,7 +145,7 @@ func TestC01BlockedMetricsDoNotStallSubscriptions(t *testing.T) {
 					t.Errorf("Send while %s blocks: %v", c.name, err)
 				}
 				synctest.Wait()
-				if n := len(other.Frames()); n != 1 {
+				if n := queuedFrames(other); n != 1 {
 					t.Errorf("unrelated subscription got %d frames while %s blocked, want 1", n, c.name)
 				}
 				before := g.calls.Load()
@@ -218,7 +218,7 @@ func TestC01BlockedLogHandlerDoesNotStallSubscriptions(t *testing.T) {
 				}
 				mustSend(t, peer, 0x7)
 				synctest.Wait()
-				if n := len(other.Frames()); n != 1 {
+				if n := queuedFrames(other); n != 1 {
 					t.Errorf("unrelated subscription got %d frames while the handler blocked, want 1", n)
 				}
 				if b.State() != canbus.StateBusOff {
@@ -246,7 +246,7 @@ func TestC01SlowSubscriberDoesNotHoldReader(t *testing.T) {
 			mustSend(t, peer, 0x101)
 			mustSend(t, peer, 0x7)
 			synctest.Wait()
-			if n := len(other.Frames()); n != 1 {
+			if n := queuedFrames(other); n != 1 {
 				t.Errorf("overflow %d: unrelated subscription got %d frames, want 1", o, n)
 			}
 			if slow.Dropped() != 2 || b.Stats().Dropped != 2 {
@@ -347,7 +347,7 @@ func TestC08ObservationQueueBounded(t *testing.T) {
 			mustSend(t, peer, canbus.ID(0x100+i))
 		}
 		synctest.Wait()
-		if n := len(s.Frames()); n != 20 {
+		if n := queuedFrames(s); n != 20 {
 			t.Errorf("%d of 20 frames delivered while a callback blocks", n)
 		}
 		if st := b.Stats(); st.ObservationsDropped == 0 {
@@ -511,8 +511,12 @@ func TestC11CloseBoundedWithStuckTransport(t *testing.T) {
 			<-st.in
 			start := time.Now()
 			err = b.Close()
-			if d := time.Since(start); d != 300*time.Millisecond {
-				t.Errorf("Close took %v", d)
+			took := 300 * time.Millisecond
+			if holdClose {
+				took += 50 * time.Millisecond // the reader's grace after a Close that spent the timeout
+			}
+			if d := time.Since(start); d != took {
+				t.Errorf("Close took %v, want %v", d, took)
 			}
 			want := uint64(1)
 			if holdClose {
@@ -588,4 +592,13 @@ func TestXLSubscriptionKeepsNewest(t *testing.T) {
 			t.Fatalf("got %v lost %d, %v", f.ID, f.LostBefore, err)
 		}
 	})
+}
+
+// queuedFrames takes the frames queued for s and returns how many.
+func queuedFrames(s *canbus.Subscription) int {
+	n := 0
+	for _, ok := s.TryReceive(); ok; _, ok = s.TryReceive() {
+		n++
+	}
+	return n
 }
