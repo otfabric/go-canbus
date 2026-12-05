@@ -489,10 +489,13 @@ func TestRepeatedErrorStateReportedOnce(t *testing.T) {
 	}
 	// The frames are handled in order: active means both warnings were.
 	waitFor(t, func() bool { return b.Stats().RxErrors == 3 && b.State() == canbus.StateActive })
+	// The observations arrive in order but after State changed: wait for
+	// the change back to active (the first change, from unknown, is also
+	// to active).
 	waitFor(t, func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		return len(m.states) > 0 && strings.HasSuffix(m.states[len(m.states)-1], ">active")
+		return len(m.states) > 0 && m.states[len(m.states)-1] == "warning>active"
 	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
