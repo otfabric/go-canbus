@@ -342,7 +342,9 @@ func TestCallbackCallsBus(t *testing.T) {
 		s, _ := b.Subscribe()
 		var calls int
 		problems := make(chan string, 8)
+		returned := make(chan struct{})
 		m.received = func() {
+			defer close(returned)
 			calls++
 			if st := b.Stats(); st.RxFrames != 1 {
 				problems <- fmt.Sprintf("Stats in the callback: %+v", st)
@@ -371,6 +373,9 @@ func TestCallbackCallsBus(t *testing.T) {
 		if err := peer.Receive(context.Background(), &answer); err != nil || answer.ID != 0x77 {
 			t.Fatalf("the frame sent by the callback: %v, %v", answer, err)
 		}
+		// The peer may receive the frame before the callback's Send has
+		// returned and counted it: wait for the callback.
+		<-returned
 		close(problems)
 		for p := range problems {
 			t.Error(p)
