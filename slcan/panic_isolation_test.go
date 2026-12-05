@@ -187,8 +187,8 @@ func TestCloseReportsStepNotWaitedFor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dev.appDevice.writeGate = wg
-		dev.appDevice.writing.Store(true)
+		dev.writeGate = wg
+		dev.writing.Store(true)
 		took, ok, err := closeWithin(c, time.Minute)
 		if !ok || took != CloseTimeout+2*50*time.Millisecond {
 			t.Fatalf("Close returned %v after %v, want after %v and two grace periods", ok, took, CloseTimeout)
