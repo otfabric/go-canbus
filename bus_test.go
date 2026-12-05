@@ -86,10 +86,8 @@ func TestBusFanOutAndFilters(t *testing.T) {
 	if only.Received() != 1 || all.Received() != 2 {
 		t.Errorf("received counters %d %d", only.Received(), all.Received())
 	}
-	select {
-	case f := <-only.Frames():
+	if f, ok := only.TryReceive(); ok {
 		t.Fatalf("unexpected %v", f)
-	default:
 	}
 	st := a.Stats()
 	if st.TxFrames != 2 || st.TxBytes != 2 {

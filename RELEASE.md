@@ -25,6 +25,13 @@ step spent the close timeout. A bus whose transport panicked reports
 `Receive` returns a frame queued just before the subscription ended
 instead of the end error.
 
+`Subscription.Ready` and `Subscription.TryReceive` replace
+`Subscription.Frames` in select loops: they keep the newest frames of a
+full `DropOldest` queue and announce each loss on the frame that follows
+it. `Frames` is deprecated; once it is called, a full `DropOldest` queue
+is discarded whole, so the next frame read announces every frame lost.
+The receive methods and `TryReceive` may be used from several goroutines.
+
 These are the findings of the independent review of v0.13.0 under
 otfabric/engineering ADR-0021 Decision 6; the repository's policy pin is
 unchanged.
@@ -37,6 +44,7 @@ unchanged.
 - `slcan`: a panic in the device's `Read`, or in a method of its read error, is recovered on the `Conn`'s reader, and a `runtime.Goexit` there has a defined cause. Before: a panic ended the process; after a `runtime.Goexit`, `Receive` reported `ErrInterfaceDown: slcan: <nil>`. Now: the reader stops and `Receive` reports `ErrInterfaceDown` naming the panic (`the device panicked in Read: …`) or the `runtime.Goexit`; a bus on the `Conn` counts failed receives and reports `StateDown`, as for a device that went away. Who notices: an application whose device (`io.ReadWriteCloser`) panics or calls `runtime.Goexit` in `Read`; canbusctl and canopenctl open slcan devices.
 - `slcan`: a panic in the device's `Close` is recovered. Before (v0.12.0 and v0.13.0): the process ended. Now: `Conn.Close` returns an error naming it (`slcan: the device's Close panicked: …`), also when the device was already gone. Who notices: as above, for `Close`.
 - `slcan`: a panic in the device's `SetWriteDeadline` or `Write` for the closing "C" is recovered and counted as a failed send (`Stats().TxErrors`). Before: in v0.13.0 the process ended; in v0.12.0 the panic reached `Close`'s caller. Now: `Close` closes the device and returns an error naming the panic (`slcan: the device's closing write panicked: …`) when it was still waiting for the write; a panic after `Close` stopped waiting is recovered, counted and ends the abandonment. Who notices: as above, for the device's write methods.
+- `canbus`: `Subscription.Frames` is deprecated, and once it was called a full `DropOldest` queue is discarded whole. Before: the reader discarded only the oldest frame, and the frames discarded were announced on the next frame queued after them, which could be a later frame than the one that follows them: with a queue of 2 holding frames 1 and 2, frame 3 discarded frame 1 and was queued announcing it, so frame 2 was read without a loss announcement although frame 1 was lost just before it. Now: a full queue discards all its frames; every one is counted (`Subscription.Dropped`, `Stats().Dropped`, one `DropQueueFull` observation for the count), and the next frame queued, which is the next one read, announces all of them in `LostBefore`. Frames lost before `Frames` was first called are announced on the frame then at the head of the queue. After an overflow the channel holds fewer frames than `WithQueueSize`. The default policy stays `DropOldest`; `DropNewest` subscriptions are unchanged. Who notices: code that reads `Frames()` under `DropOldest` and keeps up with the bus only in bursts (it gets fewer, newer frames after an overflow, with the loss on the next one); go-canopen reads `Frames()` and moves to `Ready` and `TryReceive` in its next release. `staticcheck` reports the use of `Frames` (SA1019).
 - `isotp`: a panic in the bus transport's `Send`, when the receiving goroutine sends a flow control, is recovered. Before: the process ended. Now: it is logged as `isotp: flow control not sent` with an error naming the panic, and reception goes on on a new goroutine after that send, as after a `runtime.Goexit` there. Who notices: an application whose bus transport's `Send` panics; canbusctl and canbus-interop use `isotp`.
 
 Migration: an application that recovered a panic of its device's closing
@@ -44,7 +52,58 @@ write around `slcan.Conn.Close` (possible with v0.12.0) gets it as
 `Close`'s error instead; one that read `Bus.State` to detect the end of
 the bus should read `Done` and `Err` (unchanged) or accept `StateDown`.
 No API is removed: gorelease against v0.13.0 reports no incompatible
-change.
+change, and the additions `Subscription.Ready` and
+`Subscription.TryReceive`.
+
+A select loop on `Frames()`:
+
+```go
+for {
+	select {
+	case f := <-sub.Frames():
+		handle(f)
+	case <-sub.Done():
+		return sub.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+```
+
+becomes, taking every frame queued after each value from `Ready`, and
+what is still queued once the subscription ended:
+
+```go
+for {
+	select {
+	case <-sub.Ready():
+		for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+			handle(f) // f.LostBefore: the frames lost just before f
+		}
+	case <-sub.Done():
+		for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+			handle(f)
+		}
+		return sub.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+```
+
+A loop that must look at its other cases between frames (a timer, for
+example) takes one frame per value instead: `Ready` has another value
+while frames remain queued.
+
+```go
+case <-sub.Ready():
+	if f, ok := sub.TryReceive(); ok {
+		handle(f)
+	}
+```
+
+A non-blocking read `select { case f := <-sub.Frames(): …; default: }`
+becomes `if f, ok := sub.TryReceive(); ok { … }`.
 
 Consumers in the organisation (go.mod files, searched read-only on
 2026-12-05): canbusctl and go-canopen (moving to v0.13.0), canopenctl and
@@ -55,6 +114,10 @@ library's own transports (SocketCAN, slcan), and canbusctl and
 canopenctl open slcan devices (serial ports and network connections):
 for them the changes take effect only if such a device panics.
 
+### Added
+
+- `canbus`: `Subscription.Ready` returns a channel that has a value when a frame may be queued, for select loops; `Subscription.TryReceive` takes the next frame without waiting, with its loss announcement, as `Receive` does (on a `WithXL` subscription it skips CAN XL frames).
+
 ### Fixed
 
 - `canbus`: loss attribution on `WithXL` subscriptions. `Receive` skips CAN XL frames and `ReceiveXL` skips CAN and CAN FD frames; the losses announced on a skipped frame (`LostBefore`: a full queue's discards, or the transport's drops written into a frame of the other kind) were discarded with it, so the next frame returned reported no loss and only `Subscription.Dropped` showed it (since v0.12.0). The frame returned now carries them, and a receive that ends with an error keeps them for the next frame. On a `WithXL` subscription read with `Receive` or `ReceiveXL`, `LostBefore` counts the lost frames of both kinds.
@@ -62,8 +125,10 @@ for them the changes take effect only if such a device panics.
 
 ### Changed
 
-- LIMITATIONS.md no longer lists the slcan reader without a recover.
-- RELEASE.md v0.13.0, Summary: "loss accounting and reassembly are exact" now reads "corrected"; through `Subscription.Frames()` under `DropOldest` a loss is still announced on the next frame queued after it (LIMITATIONS.md).
+- `canbus`: a subscription's receive methods and `TryReceive` may be used from several goroutines; each frame goes to one of them. A take that leaves frames queued wakes another waiting receiver: in v0.13.0, with one receive per goroutine (then documented as one goroutine at a time), two frames queued together could wake only one of two waiting receivers.
+- `isotp`: the receiving goroutine reads its subscription with `Ready` and `TryReceive` instead of `Frames`. Its subscription uses `DropNewest`, so reception is unchanged.
+- LIMITATIONS.md no longer lists the slcan reader without a recover, and lists the `Frames` overflow behaviour instead of its delayed loss announcement.
+- RELEASE.md v0.13.0, Summary: "loss accounting and reassembly are exact" now reads "corrected"; through `Subscription.Frames()` under `DropOldest` a loss was still announced on the next frame queued after it, which this release changes (Breaking).
 
 ### Tests
 
@@ -72,6 +137,7 @@ Each fails on v0.13.0 by logic (with the test seam `testHookEmptyTake` added for
 - C10: `TestC10TransportClosePanicRecovered`, `TestC10TransportPanicEndsBus` (now also `StateDown`) (`canbus`); `TestC10FlowControlSendPanicRecovered` (`isotp`); `TestC10DeviceReadPanicRecovered`, `TestC10DeviceReadGoexitCause`, `TestC10DeviceClosePanicRecovered`, `TestC10ClosingWritePanicRecovered`, `TestClosingWritePanicAfterAbandon`, `TestClosePanicsJoined`, `TestPolledCloseReportsPanicAfterReadError` (`slcan`). The panic tests run their scenario in a child process first (`internal/isolated`), then in the test's process.
 - C11: `TestCloseWaitsForWriteDeadline` (now exactly `AbandonedTotal` 1), `TestCloseReportsStepNotWaitedFor` (`slcan`); `TestRun` (`internal/observe`: a panic in time and after the abandonment).
 - Loss attribution: `TestSkippedFrameKeepsLossAnnouncement` and `TestSkippedLossKeptAcrossEndedReceive` (`Receive` and `ReceiveXL`); `TestReceiveTakesFrameQueuedBeforeEnd` (CAN and `WithXL`, with the reader's two steps run deterministically through the seam).
+- Overflow, loss position, wake-ups, concurrent reception and shutdown (`canbus`): `TestTryReceiveAnnouncesLossOnTheFollowingFrame` (CAN and `WithXL`; consecutive overflows), `TestFramesFlushesFullQueue` (the deprecated `Frames`: consecutive overflows, every frame counted and announced on the next frame read), `TestReadyWakesWhileFramesAreQueued`, `TestWaitingReceiversEachWoken` (two waiting receivers, two frames, one wake-up), `TestTryReceiveAfterDone` (the frames queued at the end, with their loss announcement). On v0.13.0 the `TryReceive` tests ran against `Ready` as the wake-up channel and `TryReceive` as a non-blocking read of `Frames()`, the v0.13.0 idiom. `TestConcurrentReceiveTakesEachFrameOnce` (`Receive` and `TryReceive` on four goroutines: each frame once, every loss announced) is a stress test for `-race`.
 - `TestC11CloseBoundedWithStuckTransport` and `slcan`'s `TestC11CloseBoundedWithHeldDevice` expect the grace after a `Close` that spent the timeout.
 - `slcan`'s `TestLongGarbageAndDrops` waits until the third frame is queued or dropped, not only counted: the reader counts a frame before it queues or drops it, so the test could read `Drops` 0 (seen once under `-race` on a loaded machine).
 

@@ -17,12 +17,14 @@ has every symbol; this is the map.
 | `XLTransport` (`SendXL`, `ReceiveAny`), `XLKernelID`, `Filter.MatchXL`, `FilterSet.MatchXL`, `XLFrame.Clone` | CAN XL transports; filters select CAN XL frames as Linux's CAN_RAW_FILTER does (on VCID<<16 \| priority, as a standard identifier) |
 | `Bus`, `NewBus`, `WithLogger`, `WithMetrics`, `WithInterfaceName`, `WithStartOnSubscribe`, `WithObservationQueueSize` (`DefaultObservationQueueSize`), `WithCloseTimeout` (`DefaultCloseTimeout`, `MaxCloseTimeout`) | One transport shared by many users; `Metrics` and the logger run on an observation goroutine of their own, and `Close` is bounded |
 | `Subscription`, `WithFilters`, `WithQueueSize`, `WithOverflow` (`DropOldest`, the default; `DropNewest`; `Block`, deprecated, is `DropNewest`), `WithoutEcho`, `Frame.LostBefore`, `XLFrame.LostBefore`, `Subscription.Dropped` | Filtered, bounded receive queues; the reader never waits for one, and a frame announces the frames lost before it |
+| `Subscription.Ready`, `Subscription.TryReceive`; `Subscription.Frames` (deprecated) | Non-blocking reception for select loops: `Ready` wakes, `TryReceive` takes a frame with its loss announcement; `Frames` discards a full `DropOldest` queue whole |
 | `Bus.SendXL`, `WithXL`, `Subscription.ReceiveAny`, `ReceiveXL` | CAN XL through a bus on an `XLTransport`; a `WithXL` subscription has one queue of every kind in arrival order |
 | `Metrics`, `NopMetrics`, `XLMetrics`, `DropReason`, `State`, `Stats` (`ObservationsDropped`, `Abandoned`, `AbandonedTotal` among its counters) | Observability |
 | Errors | see [ERRORS.md](ERRORS.md) |
 
-Concurrency: `Bus.Send` from any goroutine; one `Subscription.Receive`
-caller per subscription; `Subscribe`/`Close` any time. A `Transport`
+Concurrency: `Bus.Send` from any goroutine; a subscription's receive
+methods and `TryReceive` from several goroutines, each frame going to one
+of them; `Subscribe`/`Close` any time. A `Transport`
 allows concurrent `Send` and one `Receive` at a time. `Close` unblocks
 everything with `ErrClosed`, is safe to call more than once and from
 multiple goroutines, and a `Send` that waits for another `Send` to finish

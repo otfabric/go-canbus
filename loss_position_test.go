@@ -71,11 +71,11 @@ func TestDropOldestAnnouncesLossOnTheNextFrame(t *testing.T) {
 	}
 }
 
-// TestFramesAnnouncesLossOnTheNextFrameQueued: a consumer of Frames reads
-// the frames as queued, so under DropOldest a loss is announced on the
-// next frame queued after it; every lost frame is announced once, also
-// those discarded before Frames was called.
-func TestFramesAnnouncesLossOnTheNextFrameQueued(t *testing.T) {
+// TestFramesFlushesFullQueue: once Frames was called a full DropOldest
+// queue is discarded whole, also on consecutive overflows; every frame
+// discarded is counted and announced on the next frame read, those lost
+// before Frames was called included, on the frame then at the head.
+func TestFramesFlushesFullQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr := newScriptTransport()
 		b, err := canbus.NewBus(tr)
@@ -88,18 +88,24 @@ func TestFramesAnnouncesLossOnTheNextFrameQueued(t *testing.T) {
 			tr.frame(t, id)
 		}
 		synctest.Wait()
-		ch := s.Frames()
-		tr.frame(t, 4) // 2 discarded
-		synctest.Wait()
-		var total uint64
-		var ids []canbus.ID
-		for range 2 {
-			f := <-ch
-			ids = append(ids, f.ID)
-			total += f.LostBefore
+		ch := s.Frames() //nolint:staticcheck // SA1019: the deprecated Frames is under test
+		if f := <-ch; f.ID != 2 || f.LostBefore != 1 {
+			t.Errorf("head after Frames: frame %d announcing %d, want 2 announcing 1", f.ID, f.LostBefore)
 		}
-		if ids[0] != 3 || ids[1] != 4 || total != 2 || s.Dropped() != 2 {
-			t.Errorf("frames %v announce %d lost, Dropped %d; want 3 and 4 announcing 2", ids, total, s.Dropped())
+		// Queue [3]; 4 fills it; 5 flushes 3 and 4; 6 fills it; 7 flushes
+		// 5 and 6 (consecutive overflows).
+		for id := canbus.ID(4); id <= 7; id++ {
+			tr.frame(t, id)
+		}
+		synctest.Wait()
+		if n := len(ch); n != 1 {
+			t.Fatalf("%d frames queued, want 1", n)
+		}
+		if f := <-ch; f.ID != 7 || f.LostBefore != 4 {
+			t.Errorf("frame %d announcing %d, want 7 announcing 4", f.ID, f.LostBefore)
+		}
+		if s.Dropped() != 5 || b.Stats().Dropped != 5 || s.Received() != 7 {
+			t.Errorf("Dropped %d, Stats.Dropped %d, Received %d; want 5, 5, 7", s.Dropped(), b.Stats().Dropped, s.Received())
 		}
 	})
 }

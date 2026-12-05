@@ -101,9 +101,14 @@ waits for a subscriber: a frame that does not fit is lost for that
 subscription, counted, and announced on the frame that follows it
 (`Frame.LostBefore`). Under drop oldest the reader discards the head of
 the queue, which the queued frames cannot record: it keeps the count, and
-the receive methods add it to the frame they take next, under a mutex
-that orders the discard with the take; a frame read from `Frames()`
-carries it on the next frame queued instead. `Bus.Send` is safe for concurrent use. Subscriptions may be added
+the receive methods and `TryReceive` add it to the frame they take next,
+under a mutex that orders the reader's queueing and discards with the
+take. `Ready()` has a value when a frame may be queued; a take that
+leaves frames queued gives it another, so every waiting receiver is woken
+while frames remain. A consumer of the deprecated `Frames()` channel
+reads the queue without that mutex: once it was called, a full queue is
+discarded whole, so the next frame queued, the next one read, announces
+the loss. `Bus.Send` is safe for concurrent use. Subscriptions may be added
 and closed at any time; closing the Bus closes all subscriptions and the
 Transport. Ownership: the Bus owns its Transport after `NewBus`.
 

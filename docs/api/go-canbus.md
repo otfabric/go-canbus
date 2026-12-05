@@ -673,9 +673,11 @@ type Frame struct {
 	// transport reported lost ([DropCounter]), which may include frames
 	// the subscription's filters would not have selected and may have
 	// arrived just before or after this frame. Under [DropOldest] the
-	// receive methods announce the frames discarded on the frame that
-	// follows them; a frame read from [Subscription.Frames] carries them
-	// on the next frame queued after them. On a subscription opened
+	// receive methods and [Subscription.TryReceive] announce the frames
+	// discarded on the frame that follows them; once the deprecated
+	// [Subscription.Frames] was called a full queue is discarded whole and
+	// the next frame queued, the next one read, announces them. On a
+	// subscription opened
 	// [WithXL] it counts the lost frames of both kinds (CAN and CAN FD,
 	// and CAN XL), also when read with [Subscription.Receive] or
 	// [Subscription.ReceiveXL], which skip the other kind. Zero means no
@@ -1229,7 +1231,7 @@ WithQueueSize sets the queue capacity (default DefaultQueueSize).
 func WithXL() SubscribeOption
 ```
 
-WithXL makes the subscription receive CAN XL frames too: CAN, CAN FD and CAN XL frames share its queue in arrival order and are read with [Subscription.ReceiveAny](#func-subscription-receiveany) ([Subscription.Receive](#func-subscription-receive) and [Subscription.ReceiveXL](#func-subscription-receivexl) skip the other kind; [Subscription.Frames](#func-subscription-frames) is nil). The subscription's filters select CAN XL frames as Linux's CAN\_RAW\_FILTER does ([FilterSet.MatchXL](#func-filterset-matchxl)). Without it, CAN XL frames are not delivered, as to a SocketCAN socket without CAN\_RAW\_XL\_FRAMES.
+WithXL makes the subscription receive CAN XL frames too: CAN, CAN FD and CAN XL frames share its queue in arrival order and are read with [Subscription.ReceiveAny](#func-subscription-receiveany) ([Subscription.Receive](#func-subscription-receive) and [Subscription.ReceiveXL](#func-subscription-receivexl) skip the other kind, as does [Subscription.TryReceive](#func-subscription-tryreceive); [Subscription.Frames](#func-subscription-frames) is nil). The subscription's filters select CAN XL frames as Linux's CAN\_RAW\_FILTER does ([FilterSet.MatchXL](#func-filterset-matchxl)). Without it, CAN XL frames are not delivered, as to a SocketCAN socket without CAN\_RAW\_XL\_FRAMES.
 
 #### func WithoutEcho
 
@@ -1247,23 +1249,25 @@ type Subscription struct {
 	// without WithXL
 	// WithXL: every kind, in arrival order
 
-	// The reader's: the frames lost since the last frame queued, and the
+	// Under qmu: the frames lost since the last frame queued, and the
 	// transport's drop total when it was queued.
 
 	// Under DropOldest the reader discards the head of the queue, so the
 	// loss precedes the frame the consumer takes next, which is already
-	// queued: the receive methods add it when they take that frame. qmu
-	// orders a discard with a take.
+	// queued: the receive methods and TryReceive add it when they take
+	// that frame. Once Frames was called the consumer reads the queue
+	// directly, so the reader discards the whole queue instead and the
+	// next frame queued, the next one read, announces the loss. qmu orders
+	// the reader's queueing and discards with a take and with Frames.
 
 	// under qmu: discarded since the consumer's last take
-	// Frames was called: the reader announces discards itself
-	// pending handed to the reader when Frames is first called
-	// a frame was queued: wakes a waiting receive
+	// Frames was called (set under qmu)
+	// a frame was queued: wakes a waiting receive (Ready)
 
 }
 ```
 
-Subscription receives the frames of a [Bus](#type-bus) that pass its filters, through a bounded queue. The bus reader never waits for it: a frame that does not fit is lost for this subscription (see [Overflow](#type-overflow)), counted in [Subscription.Dropped](#func-subscription-dropped), and the next frame it delivers says how many were lost before it ([Frame.LostBefore](#func-frame-lostbefore), [XLFrame.LostBefore](#func-xlframe-lostbefore)). Its receive methods and Frames may be used from one goroutine at a time; Close and the counters from any.
+Subscription receives the frames of a [Bus](#type-bus) that pass its filters, through a bounded queue. The bus reader never waits for it: a frame that does not fit is lost for this subscription (see [Overflow](#type-overflow)), counted in [Subscription.Dropped](#func-subscription-dropped), and the next frame it delivers says how many were lost before it ([Frame.LostBefore](#func-frame-lostbefore), [XLFrame.LostBefore](#func-xlframe-lostbefore)). Its methods may be used from several goroutines; each frame goes to one receiver.
 
 #### func (Subscription) Close
 
@@ -1271,7 +1275,7 @@ Subscription receives the frames of a [Bus](#type-bus) that pass its filters, th
 func (s *Subscription) Close() error
 ```
 
-Close ends the subscription. Frames still queued can be read with Receive until it returns ErrClosed; a Receive that waits returns it at once. Close is safe to call more than once and from multiple goroutines.
+Close ends the subscription. Frames still queued can be read with Receive until it returns ErrClosed, or with TryReceive until it reports false; a Receive that waits returns it at once. Close is safe to call more than once and from multiple goroutines.
 
 #### func (Subscription) Done
 
@@ -1303,9 +1307,19 @@ Err returns why the subscription ended, or nil while it is open.
 func (s *Subscription) Frames() <-chan Frame
 ```
 
-Frames returns the queue as a channel, for use in select statements together with [Subscription.Done](#func-subscription-done). The channel is never closed. A subscription opened [WithXL](#func-withxl) has none (nil): use [Subscription.ReceiveAny](#func-subscription-receiveany).
+Frames returns the queue as a channel, for use in select statements together with [Subscription.Done](#func-subscription-done). The channel is never closed. A subscription opened [WithXL](#func-withxl) has none (nil).
 
-A frame read from the channel is the frame as queued: under DropOldest, once Frames was called, the frames discarded to make room are announced on the next frame queued after them, which can be a later frame than the one that follows them. The receive methods announce them on the frame that follows them.
+Under DropOldest, once Frames was called, a full queue discards all its frames, not only the oldest: a frame in the channel cannot be changed to announce a loss before it, so the next frame queued, which is the next one read, announces every frame discarded ([Frame.LostBefore](#func-frame-lostbefore)); each is counted ([Subscription.Dropped](#func-subscription-dropped), [Stats](#type-stats).Dropped). Frames lost before Frames was first called are announced on the frame then at the head.
+
+Deprecated: use [Subscription.Ready](#func-subscription-ready) and [Subscription.TryReceive](#func-subscription-tryreceive), which keep the newest frames of a full queue under DropOldest and announce each loss on the frame that follows it.
+
+#### func (Subscription) Ready
+
+```go
+func (s *Subscription) Ready() <-chan struct{}
+```
+
+Ready returns a channel that has a value when a frame may be queued, for use in select statements together with [Subscription.Done](#func-subscription-done): after a value from Ready, call [Subscription.TryReceive](#func-subscription-tryreceive) until it reports false. A value may come with nothing queued (another receive took the frame); none is lost while frames are queued. The channel is never closed: once Done is closed, TryReceive returns what is still queued.
 
 #### func (Subscription) Receive
 
@@ -1338,6 +1352,32 @@ func (s *Subscription) Received() uint64
 ```
 
 Received returns the number of frames queued so far.
+
+#### func (Subscription) TryReceive
+
+```go
+func (s *Subscription) TryReceive() (Frame, bool)
+```
+
+TryReceive returns the next frame, if one is queued, without waiting. It announces losses as the receive methods do: [Frame.LostBefore](#func-frame-lostbefore) counts the frames lost just before the frame it returns, under DropOldest those discarded from the queue included. On a subscription opened [WithXL](#func-withxl) it skips CAN XL frames, as [Subscription.Receive](#func-subscription-receive) does. It may be called from several goroutines; each frame goes to one of them.
+
+It replaces Frames in a select loop:
+
+	for {
+		select {
+		case <-sub.Ready():
+			for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+				handle(f) // f.LostBefore: frames lost just before f
+			}
+		case <-sub.Done():
+			for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+				handle(f)
+			}
+			return sub.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 
 ### type Transport
 
@@ -1413,8 +1453,7 @@ type XLFrame struct {
 	// the subscription's filters would not have selected and may have
 	// arrived just before or after this frame. Under [DropOldest] the
 	// receive methods announce the frames discarded on the frame that
-	// follows them; a frame read from [Subscription.Frames] carries them
-	// on the next frame queued after them. On a subscription opened
+	// follows them. On a subscription opened
 	// [WithXL] it counts the lost frames of both kinds (CAN and CAN FD,
 	// and CAN XL), also when read with [Subscription.Receive] or
 	// [Subscription.ReceiveXL], which skip the other kind. Zero means no

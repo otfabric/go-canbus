@@ -5,16 +5,18 @@ package canbus
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 
 	"github.com/otfabric/go-canbus/internal/observe"
 )
 
 // TestEvictEmpty: a queue the subscriber emptied meanwhile has nothing to
 // discard; a frame discarded is announced on the frame a receive method
-// takes next, or, once Frames was called, on the next frame queued.
+// takes next. Once Frames was called, a full queue is discarded whole and
+// the next frame queued announces every frame discarded.
 func TestEvictEmpty(t *testing.T) {
 	b := &Bus{}
-	s := &Subscription{bus: b, ch: make(chan Frame, 2)}
+	s := &Subscription{bus: b, ch: make(chan Frame, 2), ready: make(chan struct{}, 1)}
 	lost := frameLost
 	evictOldest(s, s.ch, lost)
 	if s.pending != 0 || s.dropped.Load() != 0 {
@@ -23,17 +25,27 @@ func TestEvictEmpty(t *testing.T) {
 	s.ch <- Frame{ID: 7, LostBefore: 2}
 	s.ch <- Frame{ID: 8}
 	evictOldest(s, s.ch, lost)
-	if s.pending != 3 || s.gap != 0 || s.dropped.Load() != 1 {
-		t.Fatalf("pending %d, gap %d, dropped %d", s.pending, s.gap, s.dropped.Load())
+	if s.pending != 3 || s.gap != 0 || s.dropped.Load() != 1 || len(s.ch) != 1 {
+		t.Fatalf("pending %d, gap %d, dropped %d, queued %d", s.pending, s.gap, s.dropped.Load(), len(s.ch))
 	}
+	s.Frames() // the head (frame 8) takes the pending loss with it
+	if s.pending != 0 || len(s.ch) != 1 {
+		t.Fatalf("after Frames: pending %d, queued %d", s.pending, len(s.ch))
+	}
+	s.ch <- Frame{ID: 9, LostBefore: 1}
+	evictOldest(s, s.ch, lost) // flushes 8 (carrying 3) and 9 (carrying 1)
+	if s.gap != 2+3+1 || len(s.ch) != 0 || s.dropped.Load() != 3 || s.lost(0) != 6 {
+		t.Fatalf("Frames: gap %d, queued %d, dropped %d", s.gap, len(s.ch), s.dropped.Load())
+	}
+}
+
+// TestFramesSwitchWithEmptyQueue: losses pending when Frames is first
+// called with nothing queued go to the next frame queued.
+func TestFramesSwitchWithEmptyQueue(t *testing.T) {
+	s := &Subscription{bus: &Bus{}, ch: make(chan Frame, 2), pending: 4}
 	s.Frames()
-	if s.pending != 0 || s.carry.Load() != 3 {
-		t.Fatalf("after Frames: pending %d, carry %d", s.pending, s.carry.Load())
-	}
-	s.ch <- Frame{ID: 9}
-	evictOldest(s, s.ch, lost)
-	if s.gap != 1 || s.lost(0) != 4 || s.carry.Load() != 0 {
-		t.Fatalf("raw: gap %d, carry %d", s.gap, s.carry.Load())
+	if s.pending != 0 || s.lost(0) != 4 {
+		t.Fatalf("pending %d, next LostBefore %d", s.pending, s.lost(0))
 	}
 }
 
@@ -121,4 +133,40 @@ func TestReceiveTakesFrameQueuedBeforeEnd(t *testing.T) {
 		}
 		_ = b.Close()
 	}
+}
+
+// TestWaitingReceiversEachWoken: two receivers wait on an empty queue;
+// two frames are then queued with one wake-up, as the reader leaves them
+// when it queues both before either receiver runs. The receiver woken
+// takes one frame and wakes the other for the second.
+func TestWaitingReceiversEachWoken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, err := NewBus(idleTransport{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		s, _ := b.Subscribe(WithQueueSize(4))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		got := make(chan ID, 2)
+		for range 2 {
+			go func() {
+				if f, err := s.Receive(ctx); err == nil {
+					got <- f.ID
+				}
+			}()
+		}
+		synctest.Wait() // both wait for a wake-up
+		s.ch <- Frame{ID: 1}
+		s.ch <- Frame{ID: 2}
+		select { // one wake-up for both frames
+		case s.ready <- struct{}{}:
+		default:
+		}
+		synctest.Wait()
+		if n := len(got); n != 2 {
+			t.Errorf("%d of 2 waiting receivers took a queued frame", n)
+		}
+	})
 }

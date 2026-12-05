@@ -21,7 +21,8 @@ Grouped into gaps and follow-ups, with what is not verified:
   bridge carry it. VCID pass-through and filters need Linux ≥ 6.9; earlier
   kernels (6.2..6.8) ignore VCIDs.
 - A `canbus.Subscription` opened `WithXL` has no `Frames()` channel (its
-  queue holds every kind): read it with `ReceiveAny`.
+  queue holds every kind): read it with `ReceiveAny`. `TryReceive` skips
+  CAN XL frames, as `Receive` does; there is no non-blocking `ReceiveAny`.
 - pcap and pcapng do not keep the echo mark (`Echo`); pcap keeps no
   interface name. Wireshark dissects CAN XL from 4.4 on: 4.2 (Ubuntu
   24.04's) shows CAN XL frames, libpcap's own captures included, as
@@ -114,10 +115,14 @@ Grouped into gaps and follow-ups, with what is not verified:
 - Observations (`Metrics` calls, log entries) that do not fit the
   observation queue are dropped and counted
   (`Stats().ObservationsDropped`), not delivered late.
-- `Frame.LostBefore` of a frame read from `Subscription.Frames()` under
-  `DropOldest` announces the frames discarded on the next frame queued
-  after them, which can be later than the frame that follows them; the
-  receive methods announce them on the frame that follows them.
+- `Subscription.Frames()` is deprecated. Once it was called, a full
+  `DropOldest` queue is discarded whole, not only its oldest frame: a
+  frame already in the channel cannot be changed to announce a loss
+  before it, so the next frame queued, the next one read, announces every
+  frame discarded (each counted in `Dropped`). The queue then keeps fewer
+  frames than `WithQueueSize` after an overflow. `Ready` with `TryReceive`
+  keeps the newest frames and announces each loss on the frame that
+  follows it.
 - ISO-TP: a reception ends with `ErrSequence` on any announced loss,
   also one of the transport's drops that concerned other identifiers (the
   count does not say which).

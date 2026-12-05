@@ -495,21 +495,24 @@ func (c *Conn) receive() {
 		case <-c.sub.Done():
 			// The bus ended: drain what is queued, then stop.
 			for {
-				select {
-				case f := <-c.sub.Frames():
-					c.handleFrame(&f)
-				default:
+				f, ok := c.sub.TryReceive()
+				if !ok {
 					c.ended = true
 					c.result(nil, canbus.ErrClosed)
 					c.emit()
 					return
 				}
+				c.handleFrame(&f)
 			}
 		case <-c.crC:
 			c.crC = nil
 			c.expire()
-		case f := <-c.sub.Frames():
-			c.handleFrame(&f)
+		case <-c.sub.Ready():
+			// One frame per value: Ready has another while more is
+			// queued, so the next select still sees the timer and Close.
+			if f, ok := c.sub.TryReceive(); ok {
+				c.handleFrame(&f)
+			}
 		}
 	}
 }
@@ -518,13 +521,12 @@ func (c *Conn) receive() {
 // of the next consecutive frame: one already queued arrived in time,
 // though this goroutine sees it only now (select picks either ready case).
 func (c *Conn) expire() {
-	for drained := false; !drained; {
-		select {
-		case f := <-c.sub.Frames():
-			c.handleFrame(&f)
-		default:
-			drained = true
+	for {
+		f, ok := c.sub.TryReceive()
+		if !ok {
+			break
 		}
+		c.handleFrame(&f)
 	}
 	if c.rxOn && c.crC == nil {
 		c.rxOn = false
