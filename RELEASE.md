@@ -73,6 +73,7 @@ Each fails on v0.13.0 by logic (with the test seam `testHookEmptyTake` added for
 - C11: `TestCloseWaitsForWriteDeadline` (now exactly `AbandonedTotal` 1), `TestCloseReportsStepNotWaitedFor` (`slcan`); `TestRun` (`internal/observe`: a panic in time and after the abandonment).
 - Loss attribution: `TestSkippedFrameKeepsLossAnnouncement` and `TestSkippedLossKeptAcrossEndedReceive` (`Receive` and `ReceiveXL`); `TestReceiveTakesFrameQueuedBeforeEnd` (CAN and `WithXL`, with the reader's two steps run deterministically through the seam).
 - `TestC11CloseBoundedWithStuckTransport` and `slcan`'s `TestC11CloseBoundedWithHeldDevice` expect the grace after a `Close` that spent the timeout.
+- `slcan`'s `TestLongGarbageAndDrops` waits until the third frame is queued or dropped, not only counted: the reader counts a frame before it queues or drops it, so the test could read `Drops` 0 (seen once under `-race` on a loaded machine).
 
 ---
 

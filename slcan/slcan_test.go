@@ -186,7 +186,9 @@ func TestLongGarbageAndDrops(t *testing.T) {
 	c, p := newPeer(t, Config{NoCommands: true, QueueSize: 2})
 	p.write(t, strings.Repeat("x", 600)+"\r")
 	p.write(t, "t0010\rt0020\rt0030\r")
-	for c.Stats().RxFrames < 3 {
+	// The reader counts a frame before it queues or drops it: wait until
+	// the third is queued or dropped, not only counted.
+	for n, _ := c.Drops(); c.Stats().RxFrames < 3 || n+uint64(len(c.ch)) < 3; n, _ = c.Drops() {
 		time.Sleep(time.Millisecond)
 	}
 	var g canbus.Frame
