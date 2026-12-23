@@ -77,3 +77,23 @@ func TestSecurityCallbackFailureLogged(t *testing.T) {
 		}
 	})
 }
+
+// TestLossesCounted (OBS-R02, OBS-R03): messages lost to a full receive
+// queue and flow controls nobody waits for are counted without Metrics or
+// Logger, through no queue.
+func TestLossesCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, peer, closeAll := goexitConn(t, Config{QueueSize: 1})
+		defer closeAll()
+		for range 5 {
+			peerSendHex(t, peer, "0142")
+		}
+		for range 3 {
+			peerSendHex(t, peer, "300000")
+		}
+		synctest.Wait()
+		if st := c.Stats(); st.MessagesDropped != 4 || st.FlowControlsDropped != 3 || st.FlowControlsNotSent != 0 {
+			t.Errorf("%+v, want 4 messages and 3 flow controls dropped", st)
+		}
+	})
+}

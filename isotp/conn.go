@@ -66,7 +66,9 @@ type Conn struct {
 	sec       *observe.Lane[report] // the security observations; nil when not observe
 	abandoned observe.Abandonment
 	rcall     *observe.Call // the receiving goroutine's sends through the bus
-	inBus     bool          // the receiving goroutine is in the bus's Send (its own)
+	// Losses that Metrics does not report; see Stats.
+	messagesDropped, fcNotSent, fcDropped atomic.Uint64
+	inBus                                 bool // the receiving goroutine is in the bus's Send (its own)
 
 	// Reception state, owned by the receiving goroutine and kept across
 	// the goroutines that run it (see run).
@@ -220,8 +222,9 @@ func (c *Conn) Close() error {
 	return nil
 }
 
-// Stats returns the connection's counters of observations dropped and of
-// calls into application code abandoned by Close.
+// Stats returns the connection's counters of messages, flow controls and
+// observations dropped and of calls into application code abandoned by
+// Close.
 func (c *Conn) Stats() Stats {
 	var st Stats
 	if c.obs != nil {
@@ -230,6 +233,9 @@ func (c *Conn) Stats() Stats {
 	if c.sec != nil {
 		st.SecurityObservationsDropped = c.sec.Dropped()
 	}
+	st.MessagesDropped = c.messagesDropped.Load()
+	st.FlowControlsNotSent = c.fcNotSent.Load()
+	st.FlowControlsDropped = c.fcDropped.Load()
 	st.Abandoned = c.abandoned.Now() // before the total: never above it
 	st.AbandonedTotal = c.abandoned.Total()
 	return st
@@ -480,7 +486,7 @@ func (c *Conn) run() {
 			}
 			if c.rcall.Leave() {
 				if p != nil {
-					c.logEntry(report{kind: reportFCNotSent, err: &sendPanic{value: p}})
+					c.lost(&c.fcNotSent, report{kind: reportFCNotSent, err: &sendPanic{value: p}})
 				}
 				go c.run()
 				return
@@ -648,6 +654,13 @@ func (c *Conn) metric(r report) {
 	}
 }
 
+// lost counts, in n, and logs a message or flow control that was lost. The
+// count goes through no queue, so nothing can take its place.
+func (c *Conn) lost(n *atomic.Uint64, r report) {
+	n.Add(1)
+	c.logEntry(r)
+}
+
 func (c *Conn) logEntry(r report) {
 	if c.logs {
 		c.obs.Push(r, nil)
@@ -666,7 +679,7 @@ func (c *Conn) result(data []byte, err error) {
 	select {
 	case c.rx <- result{data, err}:
 	default:
-		c.logEntry(report{kind: reportQueueFull})
+		c.lost(&c.messagesDropped, report{kind: reportQueueFull})
 	}
 }
 
@@ -700,7 +713,7 @@ func (c *Conn) sendFC(status byte) {
 		return
 	}
 	if err != nil {
-		c.logEntry(report{kind: reportFCNotSent, err: err})
+		c.lost(&c.fcNotSent, report{kind: reportFCNotSent, err: err})
 	}
 }
 
@@ -842,7 +855,7 @@ func (c *Conn) handle(f *canbus.Frame) {
 		if !c.awaitFC.Load() {
 			// No transfer of this connection waits for a flow control:
 			// a stray or duplicated one must not change the next block.
-			c.logEntry(report{kind: reportFCStray, status: fc.status})
+			c.lost(&c.fcDropped, report{kind: reportFCStray, status: fc.status})
 			return
 		}
 		// Every flow control counts (a burst of WAITs must reach the
@@ -850,7 +863,7 @@ func (c *Conn) handle(f *canbus.Frame) {
 		select {
 		case c.fc <- fc:
 		default:
-			c.logEntry(report{kind: reportFCDropped})
+			c.lost(&c.fcDropped, report{kind: reportFCDropped})
 		}
 	}
 }

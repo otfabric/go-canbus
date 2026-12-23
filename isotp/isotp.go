@@ -198,6 +198,14 @@ type Stats struct {
 	// that were not made because their queue
 	// ([SecurityObservationQueueSize]) was full or Close ended it.
 	SecurityObservationsDropped uint64
+	// MessagesDropped counts the received messages, and reception errors,
+	// that found the receive queue (Config.QueueSize) full.
+	MessagesDropped uint64
+	// FlowControlsNotSent counts the flow controls that could not be sent.
+	FlowControlsNotSent uint64
+	// FlowControlsDropped counts the flow controls received that no
+	// transfer waited for, or beyond those a transfer can hold.
+	FlowControlsDropped uint64
 }
 
 // Metrics observes an ISO-TP connection. Methods must be safe for

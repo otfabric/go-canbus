@@ -51,14 +51,20 @@ func TestSecurityObservationsPastBlockedConsumer(t *testing.T) {
 				if _, err := b.Subscribe(canbus.WithQueueSize(1)); err != nil {
 					t.Fatal(err)
 				}
+				// A state change, logged, and its error frame block either consumer.
+				warning := canbus.ErrorInfo{Class: canbus.ErrClassController, Controller: canbus.CtrlRxWarning}
+				if err := vb.InjectError(context.Background(), warning); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if !g.isEntered() {
+					t.Fatal("the consumer is not blocked")
+				}
 				for i := range 20 {
 					mustSend(t, peer, canbus.ID(0x100+i))
 				}
 				busOff(t, vb.InjectError)
 				synctest.Wait()
-				if !g.isEntered() {
-					t.Fatal("the consumer is not blocked")
-				}
 				if off.Load() != 1 || drops.Load() == 0 {
 					t.Errorf("bus-off reported %d times, losses %d times, while an ordinary consumer blocks", off.Load(), drops.Load())
 				}
@@ -84,15 +90,16 @@ func (h gatedHandler) WithGroup(string) slog.Handler      { return h }
 // TestSecurityObservationFlood: a flood of losses with the security
 // callback blocked is bounded: frames keep flowing, no goroutine is added,
 // what does not fit is counted as a security loss only and logged; Close
-// is bounded and counts the rest.
+// is bounded and counts the rest. A state change still finds room.
 func TestSecurityObservationFlood(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newAppGate()
 		logs := &logRecorder{}
 		var received atomic.Int32
-		b, peer, _ := bubbleBus(t, canbus.WithLogger(slog.New(logs)), canbus.WithCloseTimeout(500*time.Millisecond),
+		b, peer, vb := bubbleBus(t, canbus.WithLogger(slog.New(logs)), canbus.WithCloseTimeout(500*time.Millisecond),
 			canbus.WithObservationQueueSize(4096),
 			canbus.WithMetrics(&hookMetrics{drop: g.appBlock, received: func() { received.Add(1) }}))
+		withErrorFrames(t, b)
 		if _, err := b.Subscribe(canbus.WithQueueSize(1)); err != nil {
 			t.Fatal(err)
 		}
@@ -115,7 +122,8 @@ func TestSecurityObservationFlood(t *testing.T) {
 			t.Errorf("%d frames reported while OnDrop blocks, want %d", n, flood+2)
 		}
 		st := b.Stats()
-		if want := uint64(flood - canbus.SecurityObservationQueueSize); st.SecurityObservationsDropped != want || st.ObservationsDropped != 0 {
+		// Losses leave a quarter of the queue free.
+		if want := uint64(flood - canbus.SecurityObservationQueueSize*3/4); st.SecurityObservationsDropped != want || st.ObservationsDropped != 0 {
 			t.Errorf("dropped: %d security (want %d), %d ordinary (want 0)", st.SecurityObservationsDropped, want, st.ObservationsDropped)
 		}
 		logs.mu.Lock()
@@ -127,13 +135,19 @@ func TestSecurityObservationFlood(t *testing.T) {
 		if !logged {
 			t.Error("the lost security observations were not logged")
 		}
+		dropped := st.SecurityObservationsDropped
+		busOff(t, vb.InjectError)
+		synctest.Wait()
+		if n := b.Stats().SecurityObservationsDropped; n != dropped || b.State() != canbus.StateBusOff {
+			t.Errorf("the bus-off found no room behind the losses: %d dropped, %d before; state %v", n, dropped, b.State())
+		}
 		start := time.Now()
 		_ = b.Close()
 		if d := time.Since(start); d > 650*time.Millisecond {
 			t.Errorf("Close took %v", d)
 		}
-		// Those queued and the state change to closed are lost.
-		if st := b.Stats(); st.Abandoned != 1 || st.SecurityObservationsDropped != flood+1 {
+		// Those queued are lost, the changes to bus-off and closed included.
+		if st := b.Stats(); st.Abandoned != 1 || st.SecurityObservationsDropped != flood+2 {
 			t.Errorf("after Close: %+v", st)
 		}
 		g.open()

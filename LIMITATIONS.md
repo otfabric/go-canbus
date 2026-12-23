@@ -105,8 +105,9 @@ Grouped into gaps and follow-ups, with what is not verified:
   in the escape form only (first nibble 0, length in the next byte); the
   short form there is ignored, as by the Linux kernel.
 - ISO-TP: a message that does not fit the receive queue of an
-  `isotp.Conn` (`QueueSize`, default 16) is dropped with a Warn log entry;
-  there is no counter for it, and after the bus under a Conn has ended,
+  `isotp.Conn` (`QueueSize`, default 16) is dropped with a Warn log entry
+  and counted (`Stats().MessagesDropped`); it is not reported to `Metrics`.
+  After the bus under a Conn has ended,
   `Receive` returns `ErrClosed` once and then waits for its context.
 - `Close` of a bus or connection called from one of its own `Metrics`
   callbacks or log handlers returns only at the close timeout (default

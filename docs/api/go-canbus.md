@@ -61,7 +61,7 @@ MaxCloseTimeout is the largest close timeout [WithCloseTimeout](#func-withcloset
 const SecurityObservationQueueSize = 256
 ```
 
-SecurityObservationQueueSize is the number of security observations (calls into [Metrics](#type-metrics) OnDrop, OnError and OnStateChange) that wait for the bus's security observation goroutine; one that does not fit is dropped and counted in [Stats](#type-stats).SecurityObservationsDropped. Frames, queue depths and log records never take their place.
+SecurityObservationQueueSize is the number of security observations (calls into [Metrics](#type-metrics) OnDrop, OnError and OnStateChange) that wait for the bus's security observation goroutine; one that does not fit is dropped and counted in [Stats](#type-stats).SecurityObservationsDropped. Frames, queue depths and log records never take their place, and losses (OnDrop, one per frame at worst) leave a quarter of it to failures and state changes.
 
 ## Variables
 
@@ -267,7 +267,7 @@ Name returns the interface name of the bus, possibly "".
 func (b *Bus) Send(ctx context.Context, f *Frame) error
 ```
 
-Send validates the frame and transmits it. It is safe for concurrent use. Its [Metrics](#type-metrics) calls are made on the observation goroutine.
+Send validates the frame and transmits it. It is safe for concurrent use. Its [Metrics](#type-metrics) calls are made on the bus's observation goroutines.
 
 #### func (Bus) SendXL
 

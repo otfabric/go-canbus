@@ -218,6 +218,8 @@ type Conn struct {
 	// the security observations; nil when not observe
 
 	// the receiving goroutine's sends through the bus
+	// Losses that Metrics does not report; see Stats.
+
 	// the receiving goroutine is in the bus's Send (its own)
 
 	// Reception state, owned by the receiving goroutine and kept across
@@ -273,7 +275,7 @@ Send transmits one message and returns when its last frame was sent. Calls are s
 func (c *Conn) Stats() Stats
 ```
 
-Stats returns the connection's counters of observations dropped and of calls into application code abandoned by Close.
+Stats returns the connection's counters of messages, flow controls and observations dropped and of calls into application code abandoned by Close.
 
 ### type Endpoint
 
@@ -357,6 +359,14 @@ type Stats struct {
 	// that were not made because their queue
 	// ([SecurityObservationQueueSize]) was full or Close ended it.
 	SecurityObservationsDropped uint64
+	// MessagesDropped counts the received messages, and reception errors,
+	// that found the receive queue (Config.QueueSize) full.
+	MessagesDropped uint64
+	// FlowControlsNotSent counts the flow controls that could not be sent.
+	FlowControlsNotSent uint64
+	// FlowControlsDropped counts the flow controls received that no
+	// transfer waited for, or beyond those a transfer can hold.
+	FlowControlsDropped uint64
 }
 ```
 

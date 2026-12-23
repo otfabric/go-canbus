@@ -84,7 +84,8 @@ Duplicate, Delay, DelayBy, Corrupt, DropNext})`, `FaultStats`, `SetUp`,
 `MaxWait`, `MaxMessageSize`, `SendFlowWait`, `QueueSize`, `Logger`,
 `Metrics`. `EncodeSTmin`, `DecodeSTmin`. `Conn.Stats` (`Stats`:
 `ObservationsDropped`, `SecurityObservationsDropped`, `Abandoned`,
-`AbandonedTotal`), `ObservationQueueSize`, `SecurityObservationQueueSize`,
+`AbandonedTotal`, `MessagesDropped`, `FlowControlsNotSent`,
+`FlowControlsDropped`), `ObservationQueueSize`, `SecurityObservationQueueSize`,
 `CloseTimeout`.
 
 ## capture

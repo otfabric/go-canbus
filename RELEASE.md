@@ -51,6 +51,7 @@ canopen-interop implement neither `Metrics`; none needs a code change.
 ### Added
 
 - `canbus.SecurityObservationQueueSize` (256) and `isotp.SecurityObservationQueueSize` (64).
+- `isotp.Stats`: `MessagesDropped`, `FlowControlsNotSent` and `FlowControlsDropped`, which up to v0.14.1 were log entries only.
 - `Stats.SecurityObservationsDropped` (`canbus`, `isotp`), and the log entry `canbus: security observations dropped`.
 
 ### Documentation
@@ -60,7 +61,7 @@ canopen-interop implement neither `Metrics`; none needs a code change.
 
 ### Tests
 
-- `TestSecurityObservationsPastBlockedConsumer` (`canbus`, `isotp`), `TestSecurityObservationFlood`, `TestSecurityCallbackFailureOffLogger`, `TestSecurityCallbackFailureLogged`.
+- `TestSecurityObservationsPastBlockedConsumer` (`canbus`, `isotp`), `TestSecurityObservationFlood`, `TestSecurityCallbackFailureOffLogger`, `TestSecurityCallbackFailureLogged`, `TestLossesCounted`.
 - `TestCallbackClosesBus` expected the state change to `StateClosed` to be lost behind a blocked frame callback; it now expects it to be reported.
 
 ---

@@ -53,7 +53,9 @@ const DefaultObservationQueueSize = 1024
 // (calls into [Metrics] OnDrop, OnError and OnStateChange) that wait for
 // the bus's security observation goroutine; one that does not fit is
 // dropped and counted in [Stats].SecurityObservationsDropped. Frames,
-// queue depths and log records never take their place.
+// queue depths and log records never take their place, and losses (OnDrop,
+// one per frame at worst) leave a quarter of it to failures and state
+// changes.
 const SecurityObservationQueueSize = 256
 
 // DefaultCloseTimeout bounds [Bus.Close] when [WithCloseTimeout] does not
@@ -260,7 +262,8 @@ func (b *Bus) Name() string { return b.iface }
 func (b *Bus) Transport() Transport { return b.t }
 
 // Send validates the frame and transmits it. It is safe for concurrent
-// use. Its [Metrics] calls are made on the observation goroutine.
+// use. Its [Metrics] calls are made on the bus's
+// observation goroutines.
 func (b *Bus) Send(ctx context.Context, f *Frame) error {
 	if err := f.Validate(); err != nil {
 		return err
@@ -444,7 +447,11 @@ func (b *Bus) closeTransport(deadline time.Time) error {
 func (b *Bus) push(o observation, payload []byte) {
 	if o.kind.security() {
 		if b.sec != nil {
-			b.sec.Push(o, payload)
+			keep := 0
+			if o.kind == reportDrop { // one per frame at worst: leave room for the rest
+				keep = SecurityObservationQueueSize / 4
+			}
+			b.sec.PushKeep(o, payload, keep)
 		}
 		return
 	}

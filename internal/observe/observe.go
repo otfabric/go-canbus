@@ -211,9 +211,13 @@ func NewLane[T any](size int, a *Abandonment, deliver func(v *T, payload []byte)
 
 // Push queues v with a copy of payload. It reports false when the queue is
 // full or the lane closed: v is dropped and counted.
-func (l *Lane[T]) Push(v T, payload []byte) bool {
+func (l *Lane[T]) Push(v T, payload []byte) bool { return l.PushKeep(v, payload, 0) }
+
+// PushKeep is Push for an observation that must leave keep places of the
+// queue free, for the others.
+func (l *Lane[T]) PushKeep(v T, payload []byte, keep int) bool {
 	l.mu.Lock()
-	if l.closed || l.n == len(l.buf) {
+	if l.closed || l.n >= len(l.buf)-keep {
 		l.mu.Unlock()
 		l.dropped.Add(1)
 		return false

@@ -156,8 +156,8 @@ frame callback, message callback or log handler, saturation by a flood,
 separate counters, delivery and shutdown are tested by
 `TestSecurityObservationsPastBlockedConsumer`, `TestSecurityObservationFlood`
 and `TestSecurityCallbackFailureOffLogger` (`canbus`), and
-`TestSecurityObservationsPastBlockedConsumer` and
-`TestSecurityCallbackFailureLogged` (`isotp`).
+`TestSecurityObservationsPastBlockedConsumer`,
+`TestSecurityCallbackFailureLogged` and `TestLossesCounted` (`isotp`).
 
 | Row | Tests, or why the row does not apply |
 |---|---|

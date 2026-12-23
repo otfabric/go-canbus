@@ -56,7 +56,7 @@ connection, `OnError(op, err)` on its security observation goroutine.
 | `Bus.Stats().ObservationsDropped` | the other calls into `Metrics` and log entries the observation queue had no room for, or that `Close` could not deliver within its bound |
 | `Bus.Stats().Abandoned` | calls into application code (`Metrics`, the log handler, the transport's `Receive` or `Close`, a method of the error `Receive` returned) that `Close` stopped waiting for and that have not returned yet: a gauge |
 | `Bus.Stats().AbandonedTotal` | every such call `Close` stopped waiting for, returned or not: a cumulative count that never decreases; `Abandoned` is at most `AbandonedTotal` |
-| `isotp.Conn.Stats()` | `ObservationsDropped`, `SecurityObservationsDropped` (`OnError`), `Abandoned` and `AbandonedTotal`, as for the bus |
+| `isotp.Conn.Stats()` | `ObservationsDropped`, `SecurityObservationsDropped` (`OnError`), `MessagesDropped`, `FlowControlsNotSent`, `FlowControlsDropped`, `Abandoned` and `AbandonedTotal`, as for the bus |
 | `slcan.Conn.Stats()` | `Abandoned` and `AbandonedTotal` for the device calls (`Read`, the read error's methods, `SetWriteDeadline` and `Write` of the closing "C", `Close`) that `Close` stopped waiting for |
 
 ### The callback contract
@@ -96,13 +96,17 @@ breaks a message's sequence) and state changes (bus-off, interface down).
 
 A flood of losses (a subscriber that does not read on a busy bus) can fill
 the security queue: the counters `Stats().Dropped`, `TxErrors` and
-`RxFailure`, and `State()`, do not go through a queue and stay exact. The
-drops of a stray ISO-TP flow control and of a message that finds
-`Config.QueueSize` full are log records only (LIMITATIONS.md). Tests:
+`RxFailure`, and `State()`, do not go through a queue and stay exact.
+Losses (`OnDrop`, one per frame at worst) leave a quarter of the queue to
+failures and state changes. ISO-TP messages lost to a full
+`Config.QueueSize`, flow controls not sent and flow controls dropped are
+logged and counted in `isotp.Conn.Stats()` (`MessagesDropped`,
+`FlowControlsNotSent`, `FlowControlsDropped`), through no queue; `Metrics`
+does not report them. Tests:
 `TestSecurityObservationsPastBlockedConsumer`,
 `TestSecurityObservationFlood`, `TestSecurityCallbackFailureOffLogger`
 (`canbus`); `TestSecurityObservationsPastBlockedConsumer`,
-`TestSecurityCallbackFailureLogged` (`isotp`).
+`TestSecurityCallbackFailureLogged`, `TestLossesCounted` (`isotp`).
 
 The tests: `TestC01BlockedMetricsDoNotStallSubscriptions`,
 `TestC01BlockedLogHandlerDoesNotStallSubscriptions`,
