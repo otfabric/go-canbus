@@ -170,12 +170,19 @@ type Config struct {
 // one that does not fit is dropped and counted ([Stats]).
 const ObservationQueueSize = 256
 
+// SecurityObservationQueueSize is the number of security observations
+// (calls into [Metrics] OnError) a [Conn] holds for the goroutine that
+// makes them; one that does not fit is dropped and counted in
+// [Stats].SecurityObservationsDropped. Messages and log records never take
+// their place.
+const SecurityObservationQueueSize = 64
+
 // CloseTimeout bounds [Conn.Close].
 const CloseTimeout = time.Second
 
 // Stats are a connection's counters.
 type Stats struct {
-	// ObservationsDropped counts the calls into Metrics and the log
+	// ObservationsDropped counts the other calls into Metrics and the log
 	// records that were not made because the observation queue was full
 	// or Close ended it.
 	ObservationsDropped uint64
@@ -187,19 +194,35 @@ type Stats struct {
 	// waiting for, returned or not: a cumulative count that never
 	// decreases. Abandoned is at most AbandonedTotal.
 	AbandonedTotal uint64
+	// SecurityObservationsDropped counts the calls into Metrics.OnError
+	// that were not made because their queue
+	// ([SecurityObservationQueueSize]) was full or Close ended it.
+	SecurityObservationsDropped uint64
+	// MessagesDropped counts the received messages, and reception errors,
+	// that found the receive queue (Config.QueueSize) full.
+	MessagesDropped uint64
+	// FlowControlsNotSent counts the flow controls that could not be sent.
+	FlowControlsNotSent uint64
+	// FlowControlsDropped counts the flow controls received that no
+	// transfer waited for, or beyond those a transfer can hold.
+	FlowControlsDropped uint64
 }
 
 // Metrics observes an ISO-TP connection. Methods must be safe for
 // concurrent use. Embed [NopMetrics].
 //
-// Where they are called: every method runs on the connection's
-// observation goroutine, one at a time, in the order of the events. The
-// goroutine that receives the connection's frames and the goroutine that
-// calls Send only queue the observation ([ObservationQueueSize]; one that
-// does not fit is dropped and counted in [Conn.Stats]), so a callback
-// that waits holds up only the callbacks after it, never reception, the
-// flow controls of a transfer or a Send. With no Metrics and no Logger
-// there is no such goroutine.
+// Where they are called: on two goroutines of the connection. OnError, the
+// security observation, runs on one; OnMessageSent and OnMessageReceived on
+// the other, the observation goroutine, with the log records. Each makes its
+// calls one at a time, in the order of the events; between the two there is
+// no order and calls may overlap. The goroutine that receives the
+// connection's frames and the goroutine that calls Send only queue the observation ([ObservationQueueSize],
+// [SecurityObservationQueueSize]; one that does not fit is dropped and
+// counted for its queue in [Conn.Stats]), so a callback that waits holds up
+// only the callbacks after it on its goroutine, never reception, the flow
+// controls of a transfer or a Send; a message callback or log handler that
+// waits never holds up OnError. With no Metrics and no Logger
+// there is neither goroutine.
 //
 // A callback may call any method of the connection. [Conn.Close] from a
 // callback waits for the callback itself: it returns after
@@ -209,8 +232,8 @@ type Stats struct {
 // A callback that does not return normally is logged at error level, with
 // the value it ended with (a panic's value, or "runtime.Goexit") and the
 // stack, to Config.Logger. A panic is stopped where the connection calls
-// the callback; after a runtime.Goexit the observation goroutine goes on
-// on a new goroutine. Either way the next observation is delivered.
+// the callback; after a runtime.Goexit its goroutine goes on on a new
+// goroutine. Either way the next observation is delivered.
 type Metrics interface {
 	OnMessageSent(size int, d time.Duration)
 	OnMessageReceived(size int, d time.Duration)
@@ -230,27 +253,31 @@ func (NopMetrics) OnMessageReceived(int, time.Duration) {}
 func (NopMetrics) OnError(string, error) {}
 
 // guardMetrics returns m with every callback guarded: one that does not
-// return normally is logged to log at error level with its stack, and the
-// caller goes on as if it had returned. The connection calls its metrics
-// only on its observation goroutine, holding no lock. [NopMetrics] is returned as it is.
-func guardMetrics(m Metrics, log *slog.Logger) Metrics {
+// return normally is passed to failed, or to securityFailed for OnError, and
+// the caller goes on as if it had returned. The connection calls its metrics
+// only on its two observation goroutines, holding no lock. [NopMetrics] is returned as it is.
+func guardMetrics(m Metrics, failed, securityFailed callbackFailed) Metrics {
 	if _, nop := m.(NopMetrics); nop {
 		return m
 	}
-	return guardedMetrics{m: m, log: log}
+	return guardedMetrics{m: m, failed: failed, securityFailed: securityFailed}
 }
 
 type guardedMetrics struct {
-	m   Metrics
-	log *slog.Logger
+	m                      Metrics
+	failed, securityFailed callbackFailed
 }
+
+// callbackFailed reports a callback that did not return normally, with the
+// value it ended with and the stack.
+type callbackFailed func(callback string, value any, stack []byte)
 
 // ended is deferred around a callback; returned is set after the call.
 // When the callback does not return normally it logs that: a panic is
 // recovered and the caller goes on; a runtime.Goexit cannot be stopped
 // and goes on ending the goroutine (the observation goroutine then goes
 // on on a new one).
-func (g guardedMetrics) ended(callback string, returned *bool) {
+func ended(failed callbackFailed, callback string, returned *bool) {
 	if *returned {
 		return
 	}
@@ -258,26 +285,26 @@ func (g guardedMetrics) ended(callback string, returned *bool) {
 	if r := recover(); r != nil {
 		v = r
 	}
-	g.log.Error("isotp: callback did not return normally", "callback", callback, "value", v, "stack", string(debug.Stack()))
+	failed(callback, v, debug.Stack())
 }
 
 func (g guardedMetrics) OnMessageSent(size int, d time.Duration) {
 	returned := false
-	defer g.ended("Metrics.OnMessageSent", &returned)
+	defer ended(g.failed, "Metrics.OnMessageSent", &returned)
 	g.m.OnMessageSent(size, d)
 	returned = true
 }
 
 func (g guardedMetrics) OnMessageReceived(size int, d time.Duration) {
 	returned := false
-	defer g.ended("Metrics.OnMessageReceived", &returned)
+	defer ended(g.failed, "Metrics.OnMessageReceived", &returned)
 	g.m.OnMessageReceived(size, d)
 	returned = true
 }
 
 func (g guardedMetrics) OnError(op string, err error) {
 	returned := false
-	defer g.ended("Metrics.OnError", &returned)
+	defer ended(g.securityFailed, "Metrics.OnError", &returned)
 	g.m.OnError(op, err)
 	returned = true
 }

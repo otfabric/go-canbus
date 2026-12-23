@@ -57,6 +57,12 @@ const MaxCloseTimeout = time.Minute
 
 MaxCloseTimeout is the largest close timeout [WithCloseTimeout](#func-withclosetimeout) accepts. Close is bounded so that a shutdown cannot hang on application code; a bound longer than this would be one in name only.
 
+```go
+const SecurityObservationQueueSize = 256
+```
+
+SecurityObservationQueueSize is the number of security observations (calls into [Metrics](#type-metrics) OnDrop, OnError and OnStateChange) that wait for the bus's security observation goroutine; one that does not fit is dropped and counted in [Stats](#type-stats).SecurityObservationsDropped. Frames, queue depths and log records never take their place, and losses (OnDrop, one per frame at worst) leave a quarter of it to failures and state changes.
+
 ## Variables
 
 ```go
@@ -182,6 +188,8 @@ type Bus struct {
 	// nil when neither observe nor logs
 
 	// observation drops already logged (the observation goroutine's)
+	// security observation drops already logged (the observation goroutine's)
+	// the security observations; nil when not observe
 
 	// the reader's calls into the transport
 
@@ -225,9 +233,9 @@ NewBus starts a bus on t. The reader goroutine starts at once and keeps draining
 func (b *Bus) Close() error
 ```
 
-Close stops the reader, closes every subscription and the transport, and delivers the observations still queued. It waits for each at most until the close timeout ([WithCloseTimeout](#func-withclosetimeout)) after it started, and gives the reader and the observations each at least a grace of 50 ms after the transport's Close, so Close returns at most 100 ms after the close timeout. A transport's Close or Receive (a method of the error Receive returned included), or a [Metrics](#type-metrics) callback or log handler, that has not returned by then is abandoned (counted in [Stats](#type-stats).Abandoned until it returns and in [Stats](#type-stats).AbandonedTotal; nothing the bus does depends on its result), and the observations still queued are dropped and counted.
+Close stops the reader, closes every subscription and the transport, and delivers the observations still queued. It waits for each at most until the close timeout ([WithCloseTimeout](#func-withclosetimeout)) after it started, and gives the reader, the security observations and the other observations each at least a grace of 50 ms after the transport's Close, so Close returns at most 150 ms after the close timeout. A transport's Close or Receive (a method of the error Receive returned included), or a [Metrics](#type-metrics) callback or log handler, that has not returned by then is abandoned (counted in [Stats](#type-stats).Abandoned until it returns and in [Stats](#type-stats).AbandonedTotal; nothing the bus does depends on its result), and the observations still queued are dropped and counted.
 
-Close returns the error of the transport's Close, an error naming the panic when that Close panicked (recovered, and logged), or an error wrapping ErrTimeout when it did not return in time. Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. Blocked Send calls and the blocked Receive calls of the subscriptions return ErrClosed. A callback may call Close; that Close waits for the observation goroutine, which runs the callback, so it returns at the close timeout and counts the callback as abandoned until it returns.
+Close returns the error of the transport's Close, an error naming the panic when that Close panicked (recovered, and logged), or an error wrapping ErrTimeout when it did not return in time. Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. Blocked Send calls and the blocked Receive calls of the subscriptions return ErrClosed. A callback may call Close; that Close waits for the goroutine that runs the callback, so it returns at the close timeout and counts the callback as abandoned until it returns.
 
 #### func (Bus) Done
 
@@ -259,7 +267,7 @@ Name returns the interface name of the bus, possibly "".
 func (b *Bus) Send(ctx context.Context, f *Frame) error
 ```
 
-Send validates the frame and transmits it. It is safe for concurrent use. Its [Metrics](#type-metrics) calls are made on the observation goroutine.
+Send validates the frame and transmits it. It is safe for concurrent use. Its [Metrics](#type-metrics) calls are made on the bus's observation goroutines.
 
 #### func (Bus) SendXL
 
@@ -869,11 +877,11 @@ type Metrics interface {
 
 Metrics is an optional callback interface for observing a [Bus](#type-bus). A nil Metrics disables collection.
 
-Where they are called: every callback runs on the bus's observation goroutine, one at a time, in the order the bus observed the events (frames received and sent, drops, errors, state changes). The bus reader and the goroutines that call Send only queue an owned copy of what they observed; they never wait for a callback. The queue holds DefaultObservationQueueSize observations unless [WithObservationQueueSize](#func-withobservationqueuesize) sets another size; an observation that does not fit is dropped and counted ([Stats](#type-stats).ObservationsDropped, and a log entry once the goroutine catches up). So a callback that waits holds up only the callbacks after it, never a subscription or a Send. With no Metrics and no logger configured there is no such goroutine and nothing is queued. The frame passed to a callback is the bus's copy, valid during the call: do not retain or modify it. Embed [NopMetrics](#type-nopmetrics) to implement only some callbacks and to stay compatible when methods are added.
+Where they are called: on two goroutines of the bus. OnDrop, OnError and OnStateChange, the security observations, run on one; the frame and queue callbacks on the other, the observation goroutine, with the log records. Each makes its calls one at a time, in the order the bus observed the events; a call on one may overlap a call on the other, and between the two there is no order. So a Metrics must be safe for concurrent use when callbacks of both kinds share data. The bus reader and the goroutines that call Send only queue an owned copy of what they observed; they never wait for a callback. The observation goroutine's queue holds DefaultObservationQueueSize observations unless [WithObservationQueueSize](#func-withobservationqueuesize) sets another size; the security observations have a queue of SecurityObservationQueueSize, which no other observation uses. An observation that does not fit is dropped and counted for its queue ([Stats](#type-stats).ObservationsDropped, [Stats](#type-stats).SecurityObservationsDropped, and a log entry once the observation goroutine catches up). So a callback that waits holds up only the callbacks after it on its goroutine, never a subscription or a Send, and a frame callback or log handler that waits never holds up a security observation. With no Metrics and no logger configured there is neither goroutine and nothing is queued. The frame passed to a callback is the bus's copy, valid during the call: do not retain or modify it. Embed [NopMetrics](#type-nopmetrics) to implement only some callbacks and to stay compatible when methods are added.
 
-A callback may call any method of the bus and of its subscriptions. [Bus.Close](#func-bus-close) from a callback waits for the observation goroutine, that is for the callback itself: it returns after the close timeout ([WithCloseTimeout](#func-withclosetimeout)) and counts the callback as abandoned ([Stats](#type-stats).Abandoned) until it returns; starting it with "go bus.Close()" avoids the wait. Close delivers the observations queued before it within its bound; those it cannot deliver are dropped and counted, and no callback is started after it returns.
+A callback may call any method of the bus and of its subscriptions. [Bus.Close](#func-bus-close) from a callback waits for the goroutine it runs on, that is for the callback itself: it returns after the close timeout ([WithCloseTimeout](#func-withclosetimeout)) and counts the callback as abandoned ([Stats](#type-stats).Abandoned) until it returns; starting it with "go bus.Close()" avoids the wait. Close delivers the observations queued before it within its bound; those it cannot deliver are dropped and counted, and no callback is started after it returns.
 
-A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to the logger of the bus ([WithLogger](#func-withlogger)). A panic is stopped where the bus calls the callback; after a runtime.Goexit the observation goroutine goes on on a new goroutine. Either way the next observation is delivered, and the bus itself is not affected.
+A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to the logger of the bus ([WithLogger](#func-withlogger)). A panic is stopped where the bus calls the callback; after a runtime.Goexit its goroutine goes on on a new goroutine. Either way the next observation is delivered, and the bus itself is not affected.
 
 ### type Namer
 
@@ -999,7 +1007,7 @@ Option configures a [Bus](#type-bus).
 func WithCloseTimeout(d time.Duration) Option
 ```
 
-WithCloseTimeout bounds [Bus.Close](#func-bus-close) (default DefaultCloseTimeout): how long it waits for the transport's Close, for the reader and for the observations still queued; the reader and the observations each get at least a grace of 50 ms after the transport's Close. d must be positive and at most MaxCloseTimeout.
+WithCloseTimeout bounds [Bus.Close](#func-bus-close) (default DefaultCloseTimeout): how long it waits for the transport's Close, for the reader and for the observations still queued; the reader, the security observations and the other observations each get at least a grace of 50 ms after the transport's Close. d must be positive and at most MaxCloseTimeout.
 
 #### func WithInterfaceName
 
@@ -1033,7 +1041,7 @@ WithMetrics reports frames, drops, errors and state changes to m. See [Metrics](
 func WithObservationQueueSize(n int) Option
 ```
 
-WithObservationQueueSize sets how many observations (calls into [Metrics](#type-metrics), log records) wait for the observation goroutine (default DefaultObservationQueueSize). An observation that does not fit is dropped and counted ([Stats](#type-stats).ObservationsDropped). n must be positive.
+WithObservationQueueSize sets how many observations (calls into [Metrics](#type-metrics) for frames and queue depths, log records) wait for the observation goroutine (default DefaultObservationQueueSize). The security observations have SecurityObservationQueueSize of their own. An observation that does not fit is dropped and counted ([Stats](#type-stats).ObservationsDropped). n must be positive.
 
 #### func WithStartOnSubscribe
 
@@ -1164,9 +1172,11 @@ type Stats struct {
 	TxErrors  uint64 // failed send attempts
 	RxFailure uint64 // failed receive attempts other than cancellation
 
-	// ObservationsDropped counts the calls into Metrics and the log
-	// records of a [Bus] (or a transport) that were not made because its
-	// observation queue was full or Close ended it.
+	// ObservationsDropped counts the calls into Metrics for frames and
+	// queue depths and the log records of a [Bus] (or a transport) that
+	// were not made because its observation queue was full or Close ended
+	// it. Security observations are counted apart
+	// (SecurityObservationsDropped).
 	ObservationsDropped uint64
 	// Abandoned is the number of calls into application code (Metrics, a
 	// log handler, a transport's Receive or Close, a method of the error
@@ -1178,6 +1188,10 @@ type Stats struct {
 	// not: a cumulative count that never decreases. Abandoned is at most
 	// AbandonedTotal.
 	AbandonedTotal uint64
+	// SecurityObservationsDropped counts the calls into Metrics.OnDrop,
+	// OnError and OnStateChange of a [Bus] that were not made because their
+	// queue ([SecurityObservationQueueSize]) was full or Close ended it.
+	SecurityObservationsDropped uint64
 }
 ```
 

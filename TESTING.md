@@ -148,7 +148,16 @@ device of an `slcan.Conn`, and `virtual.Config.Clock`. The bus reader and
 the ISO-TP receiving goroutine run none of it except the transport, and
 the slcan reader none except the device; `Metrics` and the logger run on
 an observation goroutine per bus or connection (`internal/observe`): a
-bounded queue that drops and counts.
+bounded queue that drops and counts. `OnDrop`, `OnError` and
+`OnStateChange` run on a second one.
+
+Security-event capacity (OBS-R03, policy 1.11): admission past a blocked
+frame callback, message callback or log handler, saturation by a flood,
+separate counters, delivery and shutdown are tested by
+`TestSecurityObservationsPastBlockedConsumer`, `TestSecurityObservationFlood`
+and `TestSecurityCallbackFailureOffLogger` (`canbus`), and
+`TestSecurityObservationsPastBlockedConsumer`,
+`TestSecurityCallbackFailureLogged` and `TestLossesCounted` (`isotp`).
 
 | Row | Tests, or why the row does not apply |
 |---|---|
@@ -157,7 +166,7 @@ bounded queue that drops and counts.
 | C3 A callback calls another API | `TestCallbackCallsBus` (subscriptions, `Stats`, `Send` from a callback); no library lock is held while a callback runs; `slcan`: n/a, no callback or observer |
 | C4 A callback calls `Close` | `TestC04CloseFromCallback`, `TestCallbackClosesBus` (`canbus`); `TestC04CloseFromMetrics`, `TestCallbackClosesConn` (`isotp`); `slcan`: n/a, no callback (a device `Read` that calls `Close` is the blocked `Read` of C11) |
 | C5 Every execution reservation is occupied | `TestC08ObservationQueueBounded`: with the observation goroutine held by a callback, new observations are dropped and counted at once while frames keep reaching the subscriptions; `slcan`: n/a, no callback or observer |
-| C6 Timeouts repeat under sustained load | `TestC08ObservationQueueBounded` (the queue does not grow), `TestBusStress`; one observation goroutine per bus or connection, never more; `slcan`: n/a, no callback or observer |
+| C6 Timeouts repeat under sustained load | `TestC08ObservationQueueBounded` (the queue does not grow), `TestBusStress`; one ordinary and one security observation goroutine per bus or connection, never more (`TestSecurityObservationFlood`); `slcan`: n/a, no callback or observer |
 | C7 A result arrives late | n/a for `canbus`: no request and response. `isotp`: `TestStrayFlowControl` (late flow controls are dropped and authorize nothing); `slcan`: n/a, no callback or observer |
 | C8 An observer blocks during a state change | `TestC01BlockedMetricsDoNotStallSubscriptions` (`OnStateChange` for a peer's bus-off: `State` is committed and frames go on); events are delivered in order or dropped and counted (`TestC08ObservationQueueBounded`); `slcan`: n/a, no callback or observer |
 | C9 A store commits and fails | n/a: the library keeps no store |

@@ -135,7 +135,12 @@ errors, state changes; `isotp.Metrics` for ISO-TP messages); embed
 reader and `Send` queue an owned copy of each observation for the bus's
 observation goroutine (`internal/observe`), a bounded queue that drops
 and counts what does not fit. A callback that waits holds up only the
-callbacks after it. A callback may call the bus; one that does not
+callbacks after it on its goroutine. Losses, failures and state changes
+(`OnDrop`, `OnError`, `OnStateChange`; `isotp`: `OnError`) go through a
+second such lane, with a queue, goroutine and loss counter of its own that
+never calls the logger, so frames and slow consumers cannot take their
+place (OBSERVABILITY.md, Security-event capacity).
+A callback may call the bus; one that does not
 return normally is logged and the observation goroutine goes on, on a
 new goroutine after a `runtime.Goexit`; the logger's handler is guarded
 against panics (`internal/logguard`). The reader runs application code

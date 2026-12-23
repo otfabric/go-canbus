@@ -28,6 +28,12 @@ const ObservationQueueSize = 256
 
 ObservationQueueSize is the number of observations (calls into [Metrics](#type-metrics), log records) a [Conn](#type-conn) holds for its observation goroutine; one that does not fit is dropped and counted ([Stats](#type-stats)).
 
+```go
+const SecurityObservationQueueSize = 64
+```
+
+SecurityObservationQueueSize is the number of security observations (calls into [Metrics](#type-metrics) OnError) a [Conn](#type-conn) holds for the goroutine that makes them; one that does not fit is dropped and counted in [Stats](#type-stats).SecurityObservationsDropped. Messages and log records never take their place.
+
 ## Variables
 
 ```go
@@ -209,8 +215,11 @@ type Conn struct {
 	// closed when Close has returned
 
 	// nil when neither observe nor logs
+	// the security observations; nil when not observe
 
 	// the receiving goroutine's sends through the bus
+	// Losses that Metrics does not report; see Stats.
+
 	// the receiving goroutine is in the bus's Send (its own)
 
 	// Reception state, owned by the receiving goroutine and kept across
@@ -242,7 +251,7 @@ Dial starts an ISO-TP connection on bus: it subscribes to RxID and starts the go
 func (c *Conn) Close() error
 ```
 
-Close stops the connection. It waits for the goroutine that receives its frames, then delivers the observations still queued (calls into [Metrics](#type-metrics), log records), each at most until CloseTimeout after it started, the observations at least for a grace of 50 ms (so Close returns at most 50 ms after CloseTimeout): a send of that goroutine through the bus (its transport) or a Metrics callback or log handler that has not returned by then is abandoned (counted in [Conn.Stats](#func-conn-stats) until it returns), and the observations still queued are dropped and counted. Blocked Send and Receive calls return [canbus.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canbus#ErrClosed). Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. A callback may call Close: that Close waits for the callback itself, so it returns at the close timeout with the callback counted as abandoned.
+Close stops the connection. It waits for the goroutine that receives its frames, then delivers the observations still queued (calls into [Metrics](#type-metrics), log records), each at most until CloseTimeout after it started, the security observations and then the others at least for a grace of 50 ms (so Close returns at most 100 ms after CloseTimeout): a send of that goroutine through the bus (its transport) or a Metrics callback or log handler that has not returned by then is abandoned (counted in [Conn.Stats](#func-conn-stats) until it returns), and the observations still queued are dropped and counted. Blocked Send and Receive calls return [canbus.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canbus#ErrClosed). Close is safe to call more than once and from multiple goroutines: a later call waits for the first to finish (within the same bound) and returns nil. A callback may call Close: that Close waits for the callback itself, so it returns at the close timeout with the callback counted as abandoned.
 
 #### func (Conn) Receive
 
@@ -266,7 +275,7 @@ Send transmits one message and returns when its last frame was sent. Calls are s
 func (c *Conn) Stats() Stats
 ```
 
-Stats returns the connection's counters of observations dropped and of calls into application code abandoned by Close.
+Stats returns the connection's counters of messages, flow controls and observations dropped and of calls into application code abandoned by Close.
 
 ### type Endpoint
 
@@ -292,11 +301,11 @@ type Metrics interface {
 
 Metrics observes an ISO-TP connection. Methods must be safe for concurrent use. Embed [NopMetrics](#type-nopmetrics).
 
-Where they are called: every method runs on the connection's observation goroutine, one at a time, in the order of the events. The goroutine that receives the connection's frames and the goroutine that calls Send only queue the observation (ObservationQueueSize; one that does not fit is dropped and counted in [Conn.Stats](#func-conn-stats)), so a callback that waits holds up only the callbacks after it, never reception, the flow controls of a transfer or a Send. With no Metrics and no Logger there is no such goroutine.
+Where they are called: on two goroutines of the connection. OnError, the security observation, runs on one; OnMessageSent and OnMessageReceived on the other, the observation goroutine, with the log records. Each makes its calls one at a time, in the order of the events; between the two there is no order and calls may overlap. The goroutine that receives the connection's frames and the goroutine that calls Send only queue the observation (ObservationQueueSize, SecurityObservationQueueSize; one that does not fit is dropped and counted for its queue in [Conn.Stats](#func-conn-stats)), so a callback that waits holds up only the callbacks after it on its goroutine, never reception, the flow controls of a transfer or a Send; a message callback or log handler that waits never holds up OnError. With no Metrics and no Logger there is neither goroutine.
 
 A callback may call any method of the connection. [Conn.Close](#func-conn-close) from a callback waits for the callback itself: it returns after CloseTimeout with the callback counted as abandoned; "go conn.Close()" avoids the wait.
 
-A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to Config.Logger. A panic is stopped where the connection calls the callback; after a runtime.Goexit the observation goroutine goes on on a new goroutine. Either way the next observation is delivered.
+A callback that does not return normally is logged at error level, with the value it ended with (a panic's value, or "runtime.Goexit") and the stack, to Config.Logger. A panic is stopped where the connection calls the callback; after a runtime.Goexit its goroutine goes on on a new goroutine. Either way the next observation is delivered.
 
 ### type NopMetrics
 
@@ -334,7 +343,7 @@ OnMessageSent does nothing.
 
 ```go
 type Stats struct {
-	// ObservationsDropped counts the calls into Metrics and the log
+	// ObservationsDropped counts the other calls into Metrics and the log
 	// records that were not made because the observation queue was full
 	// or Close ended it.
 	ObservationsDropped uint64
@@ -346,6 +355,18 @@ type Stats struct {
 	// waiting for, returned or not: a cumulative count that never
 	// decreases. Abandoned is at most AbandonedTotal.
 	AbandonedTotal uint64
+	// SecurityObservationsDropped counts the calls into Metrics.OnError
+	// that were not made because their queue
+	// ([SecurityObservationQueueSize]) was full or Close ended it.
+	SecurityObservationsDropped uint64
+	// MessagesDropped counts the received messages, and reception errors,
+	// that found the receive queue (Config.QueueSize) full.
+	MessagesDropped uint64
+	// FlowControlsNotSent counts the flow controls that could not be sent.
+	FlowControlsNotSent uint64
+	// FlowControlsDropped counts the flow controls received that no
+	// transfer waited for, or beyond those a transfer can hold.
+	FlowControlsDropped uint64
 }
 ```
 

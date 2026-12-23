@@ -105,16 +105,19 @@ Grouped into gaps and follow-ups, with what is not verified:
   in the escape form only (first nibble 0, length in the next byte); the
   short form there is ignored, as by the Linux kernel.
 - ISO-TP: a message that does not fit the receive queue of an
-  `isotp.Conn` (`QueueSize`, default 16) is dropped with a Warn log entry;
-  there is no counter for it, and after the bus under a Conn has ended,
+  `isotp.Conn` (`QueueSize`, default 16) is dropped with a Warn log entry
+  and counted (`Stats().MessagesDropped`); it is not reported to `Metrics`.
+  After the bus under a Conn has ended,
   `Receive` returns `ErrClosed` once and then waits for its context.
 - `Close` of a bus or connection called from one of its own `Metrics`
   callbacks or log handlers returns only at the close timeout (default
   1 s), with the callback counted as abandoned: start it with
   `go x.Close()`. OBSERVABILITY.md has the contract.
 - Observations (`Metrics` calls, log entries) that do not fit the
-  observation queue are dropped and counted
-  (`Stats().ObservationsDropped`), not delivered late.
+  queue of their kind are dropped and counted
+  (`Stats().ObservationsDropped`, `Stats().SecurityObservationsDropped`),
+  not delivered late. There is no order between the two kinds: a state
+  change may be reported before the error frame that caused it.
 - `Subscription.Frames()` is deprecated. Once it was called, a full
   `DropOldest` queue is discarded whole, not only its oldest frame: a
   frame already in the channel cannot be changed to announce a loss

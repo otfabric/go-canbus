@@ -60,24 +60,32 @@ func (s State) String() string {
 // Metrics is an optional callback interface for observing a [Bus]. A nil
 // Metrics disables collection.
 //
-// Where they are called: every callback runs on the bus's observation
-// goroutine, one at a time, in the order the bus observed the events
-// (frames received and sent, drops, errors, state changes). The bus
-// reader and the goroutines that call Send only queue an owned copy of
-// what they observed; they never wait for a callback. The queue holds
-// [DefaultObservationQueueSize] observations unless
-// [WithObservationQueueSize] sets another size; an observation that does
-// not fit is dropped and counted ([Stats].ObservationsDropped, and a log
-// entry once the goroutine catches up). So a callback that waits holds up
-// only the callbacks after it, never a subscription or a Send. With no
-// Metrics and no logger configured there is no such goroutine and nothing
-// is queued. The frame passed to a callback is the bus's copy, valid
-// during the call: do not retain or modify it. Embed [NopMetrics] to
-// implement only some callbacks and to stay compatible when methods are
-// added.
+// Where they are called: on two goroutines of the bus. OnDrop, OnError
+// and OnStateChange, the security observations, run on one; the frame and
+// queue callbacks on the other, the observation goroutine, with the log
+// records. Each makes its calls one at a time, in the order the bus
+// observed the events; a call on one may overlap a call on the other, and
+// between the two there is no order. So a Metrics must be safe for
+// concurrent use when callbacks of both kinds share data. The bus reader
+// and the goroutines that call Send only queue an owned copy of what they
+// observed; they never wait for a callback. The observation goroutine's
+// queue holds [DefaultObservationQueueSize] observations unless
+// [WithObservationQueueSize] sets another size; the security observations
+// have a queue of [SecurityObservationQueueSize], which no other
+// observation uses. An observation that does not fit is dropped and counted
+// for its queue ([Stats].ObservationsDropped,
+// [Stats].SecurityObservationsDropped, and a log entry once the observation
+// goroutine catches up). So a callback that waits holds up only the
+// callbacks after it on its goroutine, never a subscription or a Send, and
+// a frame callback or log handler that waits never holds up a security
+// observation. With no Metrics and no logger configured there is neither
+// goroutine and nothing is queued. The frame passed to a callback is the
+// bus's copy, valid during the call: do not retain or modify it. Embed
+// [NopMetrics] to implement only some callbacks and to stay compatible when
+// methods are added.
 //
 // A callback may call any method of the bus and of its subscriptions.
-// [Bus.Close] from a callback waits for the observation goroutine, that
+// [Bus.Close] from a callback waits for the goroutine it runs on, that
 // is for the callback itself: it returns after the close timeout
 // ([WithCloseTimeout]) and counts the callback as abandoned
 // ([Stats].Abandoned) until it returns; starting it with "go bus.Close()"
@@ -88,8 +96,8 @@ func (s State) String() string {
 // A callback that does not return normally is logged at error level, with
 // the value it ended with (a panic's value, or "runtime.Goexit") and the
 // stack, to the logger of the bus ([WithLogger]). A panic is stopped where
-// the bus calls the callback; after a runtime.Goexit the observation
-// goroutine goes on on a new goroutine. Either way the next observation
+// the bus calls the callback; after a runtime.Goexit its goroutine
+// goes on on a new goroutine. Either way the next observation
 // is delivered, and the bus itself is not affected.
 type Metrics interface {
 	// OnFrameSent is called after a frame was handed to the transport.
@@ -109,15 +117,15 @@ type Metrics interface {
 }
 
 // guardMetrics returns m with every callback guarded: one that does not
-// return normally is logged to log at error level with its stack, and the
-// caller goes on as if it had returned. The bus calls its metrics only on
-// its observation goroutine, holding no lock. [NopMetrics] is returned as it
+// return normally is passed to failed, or to securityFailed for a security
+// observation, and the caller goes on as if it had returned. The bus calls
+// its metrics only on its two observation goroutines, holding no lock. [NopMetrics] is returned as it
 // is. The result is an [XLMetrics] when m is one.
-func guardMetrics(m Metrics, log *slog.Logger) Metrics {
+func guardMetrics(m Metrics, failed, securityFailed callbackFailed) Metrics {
 	if _, nop := m.(NopMetrics); nop {
 		return m
 	}
-	g := guardedMetrics{m: m, log: log}
+	g := guardedMetrics{m: m, failed: failed, securityFailed: securityFailed}
 	if x, ok := m.(XLMetrics); ok {
 		return guardedXLMetrics{guardedMetrics: g, x: x}
 	}
@@ -125,8 +133,17 @@ func guardMetrics(m Metrics, log *slog.Logger) Metrics {
 }
 
 type guardedMetrics struct {
-	m   Metrics
-	log *slog.Logger
+	m                      Metrics
+	failed, securityFailed callbackFailed
+}
+
+// callbackFailed reports a callback that did not return normally, with the
+// value it ended with and the stack.
+type callbackFailed func(callback string, value any, stack []byte)
+
+// logCallback logs a callback that did not return normally.
+func logCallback(log *slog.Logger, callback string, value any, stack []byte) {
+	log.Error("canbus: callback did not return normally", "callback", callback, "value", value, "stack", string(stack))
 }
 
 // goexit is the value logged for a callback that called runtime.Goexit.
@@ -137,7 +154,7 @@ const goexit = "runtime.Goexit"
 // recovered and the caller goes on; a runtime.Goexit cannot be stopped
 // and goes on ending the goroutine (the observation goroutine then goes
 // on on a new one, see internal/observe).
-func (g guardedMetrics) ended(callback string, returned *bool) {
+func ended(failed callbackFailed, callback string, returned *bool) {
 	if *returned {
 		return
 	}
@@ -145,47 +162,47 @@ func (g guardedMetrics) ended(callback string, returned *bool) {
 	if r := recover(); r != nil {
 		v = r
 	}
-	g.log.Error("canbus: callback did not return normally", "callback", callback, "value", v, "stack", string(debug.Stack()))
+	failed(callback, v, debug.Stack())
 }
 
 func (g guardedMetrics) OnFrameSent(iface string, f *Frame) {
 	returned := false
-	defer g.ended("Metrics.OnFrameSent", &returned)
+	defer ended(g.failed, "Metrics.OnFrameSent", &returned)
 	g.m.OnFrameSent(iface, f)
 	returned = true
 }
 
 func (g guardedMetrics) OnFrameReceived(iface string, f *Frame) {
 	returned := false
-	defer g.ended("Metrics.OnFrameReceived", &returned)
+	defer ended(g.failed, "Metrics.OnFrameReceived", &returned)
 	g.m.OnFrameReceived(iface, f)
 	returned = true
 }
 
 func (g guardedMetrics) OnDrop(iface string, reason DropReason, n uint64) {
 	returned := false
-	defer g.ended("Metrics.OnDrop", &returned)
+	defer ended(g.securityFailed, "Metrics.OnDrop", &returned)
 	g.m.OnDrop(iface, reason, n)
 	returned = true
 }
 
 func (g guardedMetrics) OnError(iface, op string, err error) {
 	returned := false
-	defer g.ended("Metrics.OnError", &returned)
+	defer ended(g.securityFailed, "Metrics.OnError", &returned)
 	g.m.OnError(iface, op, err)
 	returned = true
 }
 
 func (g guardedMetrics) OnQueue(iface string, depth, capacity int) {
 	returned := false
-	defer g.ended("Metrics.OnQueue", &returned)
+	defer ended(g.failed, "Metrics.OnQueue", &returned)
 	g.m.OnQueue(iface, depth, capacity)
 	returned = true
 }
 
 func (g guardedMetrics) OnStateChange(iface string, from, to State) {
 	returned := false
-	defer g.ended("Metrics.OnStateChange", &returned)
+	defer ended(g.securityFailed, "Metrics.OnStateChange", &returned)
 	g.m.OnStateChange(iface, from, to)
 	returned = true
 }
@@ -198,14 +215,14 @@ type guardedXLMetrics struct {
 
 func (g guardedXLMetrics) OnXLFrameSent(iface string, x *XLFrame) {
 	returned := false
-	defer g.ended("XLMetrics.OnXLFrameSent", &returned)
+	defer ended(g.failed, "XLMetrics.OnXLFrameSent", &returned)
 	g.x.OnXLFrameSent(iface, x)
 	returned = true
 }
 
 func (g guardedXLMetrics) OnXLFrameReceived(iface string, x *XLFrame) {
 	returned := false
-	defer g.ended("XLMetrics.OnXLFrameReceived", &returned)
+	defer ended(g.failed, "XLMetrics.OnXLFrameReceived", &returned)
 	g.x.OnXLFrameReceived(iface, x)
 	returned = true
 }

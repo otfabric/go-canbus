@@ -49,6 +49,15 @@ const DefaultQueueSize = 1024
 // when [WithObservationQueueSize] does not set it.
 const DefaultObservationQueueSize = 1024
 
+// SecurityObservationQueueSize is the number of security observations
+// (calls into [Metrics] OnDrop, OnError and OnStateChange) that wait for
+// the bus's security observation goroutine; one that does not fit is
+// dropped and counted in [Stats].SecurityObservationsDropped. Frames,
+// queue depths and log records never take their place, and losses (OnDrop,
+// one per frame at worst) leave a quarter of it to failures and state
+// changes.
+const SecurityObservationQueueSize = 256
+
 // DefaultCloseTimeout bounds [Bus.Close] when [WithCloseTimeout] does not
 // set it.
 const DefaultCloseTimeout = time.Second
@@ -86,7 +95,9 @@ type Bus struct {
 
 	obs          *observe.Lane[observation] // nil when neither observe nor logs
 	obsSize      int
-	obsDropped   uint64 // observation drops already logged (the observation goroutine's)
+	obsDropped   uint64                     // observation drops already logged (the observation goroutine's)
+	secDropped   uint64                     // security observation drops already logged (the observation goroutine's)
+	sec          *observe.Lane[observation] // the security observations; nil when not observe
 	closeTimeout time.Duration
 	abandoned    observe.Abandonment
 	rcall        *observe.Call // the reader's calls into the transport
@@ -139,8 +150,9 @@ func WithMetrics(m Metrics) Option {
 }
 
 // WithObservationQueueSize sets how many observations (calls into
-// [Metrics], log records) wait for the observation goroutine (default
-// [DefaultObservationQueueSize]). An observation that does not fit is
+// [Metrics] for frames and queue depths, log records) wait for the
+// observation goroutine (default [DefaultObservationQueueSize]). The
+// security observations have [SecurityObservationQueueSize] of their own. An observation that does not fit is
 // dropped and counted ([Stats].ObservationsDropped). n must be positive.
 func WithObservationQueueSize(n int) Option {
 	return func(b *Bus) error {
@@ -154,8 +166,9 @@ func WithObservationQueueSize(n int) Option {
 
 // WithCloseTimeout bounds [Bus.Close] (default [DefaultCloseTimeout]): how
 // long it waits for the transport's Close, for the reader and for the
-// observations still queued; the reader and the observations each get at
-// least a grace of 50 ms after the transport's Close. d must be positive
+// observations still queued; the reader, the security observations and the
+// other observations each get at least a grace of 50 ms after the
+// transport's Close. d must be positive
 // and at most [MaxCloseTimeout].
 func WithCloseTimeout(d time.Duration) Option {
 	return func(b *Bus) error {
@@ -211,13 +224,23 @@ func NewBus(t Transport, opts ...Option) (*Bus, error) {
 	}
 	_, nop := b.metrics.(NopMetrics)
 	b.observe = !nop
-	b.metrics = guardMetrics(b.metrics, b.log)
+	b.metrics = guardMetrics(b.metrics, func(callback string, value any, stack []byte) {
+		logCallback(b.log, callback, value, stack)
+	}, func(callback string, value any, stack []byte) {
+		// On the security goroutine, which never waits for the logger.
+		if b.logs {
+			b.push(observation{kind: reportCallbackLog, op: callback, value: value}, stack)
+		}
+	})
 	b.xlMetrics, _ = b.metrics.(XLMetrics)
 	b.xt, _ = t.(XLTransport)
 	b.dc, _ = t.(DropCounter)
 	b.rcall = observe.NewCall(&b.abandoned)
 	if b.observe || b.logs {
 		b.obs = observe.NewLane(b.obsSize, &b.abandoned, b.deliverObservation)
+	}
+	if b.observe {
+		b.sec = observe.NewLane(SecurityObservationQueueSize, &b.abandoned, b.deliverSecurity)
 	}
 	empty := []*Subscription{}
 	b.subs.Store(&empty)
@@ -239,7 +262,8 @@ func (b *Bus) Name() string { return b.iface }
 func (b *Bus) Transport() Transport { return b.t }
 
 // Send validates the frame and transmits it. It is safe for concurrent
-// use. Its [Metrics] calls are made on the observation goroutine.
+// use. Its [Metrics] calls are made on the bus's
+// observation goroutines.
 func (b *Bus) Send(ctx context.Context, f *Frame) error {
 	if err := f.Validate(); err != nil {
 		return err
@@ -327,6 +351,9 @@ func (b *Bus) Stats() Stats {
 	if b.obs != nil {
 		st.ObservationsDropped = b.obs.Dropped()
 	}
+	if b.sec != nil {
+		st.SecurityObservationsDropped = b.sec.Dropped()
+	}
 	st.Abandoned = b.abandoned.Now() // before the total: never above it
 	st.AbandonedTotal = b.abandoned.Total()
 	return st
@@ -348,9 +375,9 @@ func (b *Bus) Done() <-chan struct{} { return b.done }
 // Close stops the reader, closes every subscription and the transport,
 // and delivers the observations still queued. It waits for each at most
 // until the close timeout ([WithCloseTimeout]) after it started, and gives
-// the reader and the observations each at least a grace of 50 ms after
-// the transport's Close, so Close returns at most 100 ms after the close
-// timeout. A transport's Close or Receive (a method of the error Receive
+// the reader, the security observations and the other observations each at
+// least a grace of 50 ms after the transport's Close, so Close returns at
+// most 150 ms after the close timeout. A transport's Close or Receive (a method of the error Receive
 // returned included), or a [Metrics] callback or log handler, that has not
 // returned by then is abandoned (counted in [Stats].Abandoned until it
 // returns and in [Stats].AbandonedTotal; nothing the bus does depends on
@@ -363,8 +390,7 @@ func (b *Bus) Done() <-chan struct{} { return b.done }
 // for the first to finish (within the same bound) and returns nil. Blocked
 // Send calls and the blocked Receive calls of the subscriptions return
 // [ErrClosed]. A callback may call Close; that Close waits for the
-// observation goroutine, which runs the callback, so it returns at the
-// close timeout and counts the callback as abandoned until it returns.
+// goroutine that runs the callback, so it returns at the close timeout and counts the callback as abandoned until it returns.
 func (b *Bus) Close() error {
 	if !b.closing.CompareAndSwap(false, true) {
 		<-b.closed
@@ -390,6 +416,10 @@ func (b *Bus) Close() error {
 	t.Stop()
 	b.closeSubs()
 	b.setState(StateClosed)
+	if b.sec != nil { // first: a callback that fails there is logged by obs
+		step, _ = observe.StepDeadline(deadline)
+		b.sec.Close(step)
+	}
 	if b.obs != nil {
 		step, _ = observe.StepDeadline(deadline)
 		b.obs.Close(step)
@@ -413,8 +443,18 @@ func (b *Bus) closeTransport(deadline time.Time) error {
 	return err
 }
 
-// push queues an observation for the observation goroutine.
+// push queues an observation for the goroutine that delivers its kind.
 func (b *Bus) push(o observation, payload []byte) {
+	if o.kind.security() {
+		if b.sec != nil {
+			keep := 0
+			if o.kind == reportDrop { // one per frame at worst: leave room for the rest
+				keep = SecurityObservationQueueSize / 4
+			}
+			b.sec.PushKeep(o, payload, keep)
+		}
+		return
+	}
 	if b.obs != nil {
 		b.obs.Push(o, payload)
 	}
@@ -529,7 +569,16 @@ const (
 	reportQueue                             // Metrics.OnQueue
 	reportFrameSent                         // Metrics.OnFrameSent
 	reportXLFrameSent                       // XLMetrics.OnXLFrameSent
+	reportCallbackLog                       // the log entry of a security callback that did not return normally
 )
+
+// security reports whether k is a security observation: a loss, a failure
+// or a state change. They have a queue and a goroutine of their own, so
+// that neither the traffic nor a callback or log handler that waits takes
+// their place.
+func (k reportKind) security() bool {
+	return k == reportDrop || k == reportError || k == reportState
+}
 
 // observation is one call into Metrics or the logger, with the values it
 // needs, owned by the bus. A CAN XL frame's payload travels beside it.
@@ -541,6 +590,7 @@ type observation struct {
 	depth, capacity int
 	op              string
 	err             error
+	value           any // what a callback ended with
 	f               Frame
 	x               XLFrame // Data: the payload given with it
 }
@@ -551,19 +601,19 @@ func (b *Bus) deliverObservation(o *observation, payload []byte) {
 		b.log.Warn("canbus: observations dropped", "interface", b.iface, "count", d-b.obsDropped)
 		b.obsDropped = d
 	}
+	if b.sec != nil && b.logs {
+		if d := b.sec.Dropped(); d > b.secDropped {
+			b.log.Warn("canbus: security observations dropped", "interface", b.iface, "count", d-b.secDropped)
+			b.secDropped = d
+		}
+	}
 	switch o.kind {
-	case reportDrop:
-		b.metrics.OnDrop(b.iface, o.reason, o.n)
 	case reportDropLog:
 		b.log.Warn("canbus: frames lost", "interface", b.iface, "reason", o.reason.String(), "count", o.n)
-	case reportError:
-		b.metrics.OnError(b.iface, o.op, o.err)
 	case reportErrorLog:
 		b.log.Warn("canbus: receive failed", "interface", b.iface, "error", o.err)
 	case reportCloseLog:
 		b.log.Error("canbus: close failed", "interface", b.iface, "error", o.err)
-	case reportState:
-		b.metrics.OnStateChange(b.iface, o.from, o.to)
 	case reportStateLog:
 		b.log.Info("canbus: state changed", "interface", b.iface, "from", o.from.String(), "to", o.to.String())
 	case reportFrame:
@@ -580,6 +630,24 @@ func (b *Bus) deliverObservation(o *observation, payload []byte) {
 		x := o.x
 		x.Data = payload
 		b.xlMetrics.OnXLFrameSent(b.iface, &x)
+	case reportCallbackLog:
+		logCallback(b.log, o.op, o.value, payload)
+	case reportDrop, reportError, reportState: // on the security lane (push)
+	}
+}
+
+// deliverSecurity makes the call of o on the security observation
+// goroutine. It never calls the logger.
+func (b *Bus) deliverSecurity(o *observation, _ []byte) {
+	switch o.kind {
+	case reportDrop:
+		b.metrics.OnDrop(b.iface, o.reason, o.n)
+	case reportError:
+		b.metrics.OnError(b.iface, o.op, o.err)
+	case reportState:
+		b.metrics.OnStateChange(b.iface, o.from, o.to)
+	case reportDropLog, reportErrorLog, reportCloseLog, reportStateLog, reportFrame, reportXLFrame,
+		reportQueue, reportFrameSent, reportXLFrameSent, reportCallbackLog: // on the ordinary lane (push)
 	}
 }
 

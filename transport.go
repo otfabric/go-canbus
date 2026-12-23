@@ -83,9 +83,11 @@ type Stats struct {
 	TxErrors  uint64 // failed send attempts
 	RxFailure uint64 // failed receive attempts other than cancellation
 
-	// ObservationsDropped counts the calls into Metrics and the log
-	// records of a [Bus] (or a transport) that were not made because its
-	// observation queue was full or Close ended it.
+	// ObservationsDropped counts the calls into Metrics for frames and
+	// queue depths and the log records of a [Bus] (or a transport) that
+	// were not made because its observation queue was full or Close ended
+	// it. Security observations are counted apart
+	// (SecurityObservationsDropped).
 	ObservationsDropped uint64
 	// Abandoned is the number of calls into application code (Metrics, a
 	// log handler, a transport's Receive or Close, a method of the error
@@ -97,4 +99,8 @@ type Stats struct {
 	// not: a cumulative count that never decreases. Abandoned is at most
 	// AbandonedTotal.
 	AbandonedTotal uint64
+	// SecurityObservationsDropped counts the calls into Metrics.OnDrop,
+	// OnError and OnStateChange of a [Bus] that were not made because their
+	// queue ([SecurityObservationQueueSize]) was full or Close ended it.
+	SecurityObservationsDropped uint64
 }

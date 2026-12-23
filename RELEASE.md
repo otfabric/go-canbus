@@ -5,6 +5,67 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.15.0
+
+**Date:** 2026-12-23
+**Previous release:** v0.14.1
+
+### Summary
+
+Losses, failures and state changes are reported on a queue and a goroutine
+of their own. Up to v0.14.1 they shared one with every frame, queue depth
+and log record, so a busy bus, or a frame callback or log handler that
+waited, could take their place, and the losses of both were one count. This
+is review rule OBS-R03 of otfabric/engineering policy 1.11, which the
+repository now follows. No exported identifier is changed or removed, and
+nothing changes on the bus.
+
+### Breaking
+
+Behaviour changes in a minor release, as remediation of a resource-bounding
+defect (otfabric/engineering ADR-0021, ADR-0022). No option restores the
+shared queue, which would let ordinary traffic take the capacity of these
+reports again.
+
+- `canbus`: `Metrics.OnDrop`, `OnError` and `OnStateChange` run on a second goroutine of the bus. Before: every callback ran on one goroutine, one at a time, in the order of the events. Now: that holds for these three together and for the other callbacks together; a call of one group may overlap a call of the other, and there is no order between them (a bus-off may be reported before the error frame that caused it). Who notices: a `Metrics` whose callbacks of both groups use the same data without a lock.
+- `isotp`: `Metrics.OnError` likewise runs apart from `OnMessageSent` and `OnMessageReceived`. The documentation already asked for methods safe for concurrent use.
+- `canbus`, `isotp`: the losses of these reports are counted in `Stats().SecurityObservationsDropped`, no longer in `Stats().ObservationsDropped`. Who notices: an application that alarms on `ObservationsDropped`; it should watch both.
+- `canbus`, `isotp`: `Close` may return up to 150 ms (bus) or 100 ms (`isotp.Conn`) after the close timeout, 50 ms more than before, as the second queue gets a grace of its own; and it still reports the state change to `StateClosed` when a frame callback blocks. Who notices: code that measures how long `Close` takes.
+- `canbus`: `WithObservationQueueSize` sizes the queue of the ordinary observations only.
+
+Migration: give a `Metrics` that shares data between the groups a mutex or atomics:
+
+```go
+type counts struct {
+	canbus.NopMetrics
+	frames, losses atomic.Uint64 // were plain integers
+}
+
+func (c *counts) OnFrameReceived(string, *canbus.Frame)          { c.frames.Add(1) }
+func (c *counts) OnDrop(_ string, _ canbus.DropReason, n uint64) { c.losses.Add(n) }
+```
+
+Consumers in otfabric: go-canopen, canbusctl, canopenctl, canbus-interop and
+canopen-interop implement neither `Metrics`; none needs a code change.
+
+### Added
+
+- `canbus.SecurityObservationQueueSize` (256) and `isotp.SecurityObservationQueueSize` (64).
+- `isotp.Stats`: `MessagesDropped`, `FlowControlsNotSent` and `FlowControlsDropped`, which up to v0.14.1 were log entries only.
+- `Stats.SecurityObservationsDropped` (`canbus`, `isotp`), and the log entry `canbus: security observations dropped`.
+
+### Documentation
+
+- OBSERVABILITY.md, "Security-event capacity": what is a security observation here, admission, saturation, delivery and shutdown.
+- otfabric/engineering policy 1.10 to 1.11, checker v1.11.2.
+
+### Tests
+
+- `TestSecurityObservationsPastBlockedConsumer` (`canbus`, `isotp`), `TestSecurityObservationFlood`, `TestSecurityCallbackFailureOffLogger`, `TestSecurityCallbackFailureLogged`, `TestLossesCounted`.
+- `TestCallbackClosesBus` expected the state change to `StateClosed` to be lost behind a blocked frame callback; it now expects it to be reported.
+
+---
+
 ## v0.14.1
 
 **Date:** 2026-12-12

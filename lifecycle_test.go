@@ -405,9 +405,10 @@ func TestCallbackClosesBus(t *testing.T) {
 			go func() { closed <- b.Close() }()
 			<-release // the callback is still running
 		}
+		var closedSeen atomic.Int32
 		m.state = func(_, to canbus.State) {
 			if to == canbus.StateClosed {
-				t.Error("a callback ran after Close gave up on the observation goroutine")
+				closedSeen.Add(1) // on the security goroutine, which nothing blocks
 			}
 		}
 		b, peer, _ := bubbleBus(t, canbus.WithMetrics(m), canbus.WithCloseTimeout(time.Second))
@@ -423,13 +424,16 @@ func TestCallbackClosesBus(t *testing.T) {
 		if d := time.Since(start); d != time.Second {
 			t.Errorf("Close took %v, want the close timeout", d)
 		}
+		if n := closedSeen.Load(); n != 1 {
+			t.Errorf("StateClosed reported %d times when Close returned, want once", n)
+		}
 		select {
 		case <-b.Done():
 		default:
 			t.Fatal("Done is not closed after Close returned")
 		}
 		if st := b.Stats(); st.Abandoned != 1 || st.ObservationsDropped == 0 {
-			t.Errorf("after Close: %+v, want 1 abandoned and the state change dropped", st)
+			t.Errorf("after Close: %+v, want 1 abandoned and the observations behind it dropped", st)
 		}
 		if !errors.Is(b.Err(), canbus.ErrClosed) || b.State() != canbus.StateClosed {
 			t.Errorf("after Close: %v, %v", b.Err(), b.State())
@@ -441,6 +445,9 @@ func TestCallbackClosesBus(t *testing.T) {
 		synctest.Wait()
 		if n := b.Stats().Abandoned; n != 0 {
 			t.Errorf("%d abandoned after the callback returned", n)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Errorf("%d frame callbacks, want none after Close gave up on their goroutine", n)
 		}
 	})
 }
