@@ -63,6 +63,7 @@ type Conn struct {
 	closed  chan struct{} // closed when Close has returned
 
 	obs       *observe.Lane[report] // nil when neither observe nor logs
+	sec       *observe.Lane[report] // the security observations; nil when not observe
 	abandoned observe.Abandonment
 	rcall     *observe.Call // the receiving goroutine's sends through the bus
 	inBus     bool          // the receiving goroutine is in the bus's Send (its own)
@@ -108,16 +109,25 @@ const (
 	reportSent                                // Metrics.OnMessageSent
 	reportSendFailed                          // Metrics.OnError for "send"
 	reportSendFailedLog                       // the log entry of a failed send
+	reportCallbackLog                         // the log entry of an OnError that did not return normally
 )
+
+// security reports whether k is a security observation: a failed send or
+// reception. They have a queue and a goroutine of their own, so that
+// neither the messages nor a callback or log handler that waits takes
+// their place.
+func (k reportKind) security() bool { return k == reportFailed || k == reportSendFailed }
 
 // report is one call into Metrics or the logger, made on the
 // connection's observation goroutine.
 type report struct {
 	kind   reportKind
+	op     string // the callback that did not return normally
 	size   int
 	d      time.Duration
 	err    error
 	status byte
+	value  any // what a callback ended with
 }
 
 // Dial starts an ISO-TP connection on bus: it subscribes to RxID and
@@ -127,7 +137,6 @@ func Dial(bus *canbus.Bus, cfg Config) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.Metrics = guardMetrics(cfg.Metrics, cfg.Logger)
 	f := canbus.ExactStandard(cfg.RxID)
 	if cfg.ExtendedIDs {
 		f = canbus.ExactExtended(cfg.RxID)
@@ -153,6 +162,15 @@ func Dial(bus *canbus.Bus, cfg Config) (*Conn, error) {
 	if c.observe || c.logs {
 		c.obs = observe.NewLane(ObservationQueueSize, &c.abandoned, c.deliver)
 	}
+	if c.observe {
+		c.sec = observe.NewLane(SecurityObservationQueueSize, &c.abandoned, c.deliverSecurity)
+	}
+	c.cfg.Metrics = guardMetrics(cfg.Metrics, c.logCallback, func(callback string, value any, stack []byte) {
+		// On the security goroutine, which never waits for the logger.
+		if c.logs {
+			c.obs.Push(report{kind: reportCallbackLog, op: callback, value: value}, stack)
+		}
+	})
 	if cfg.Addressing != Normal {
 		c.off = 1
 	}
@@ -163,8 +181,9 @@ func Dial(bus *canbus.Bus, cfg Config) (*Conn, error) {
 // Close stops the connection. It waits for the goroutine that receives
 // its frames, then delivers the observations still queued (calls into
 // [Metrics], log records), each at most until [CloseTimeout] after it
-// started, the observations at least for a grace of 50 ms (so Close
-// returns at most 50 ms after CloseTimeout): a send of that goroutine
+// started, the security observations and then the
+// others at least for a grace of 50 ms (so Close returns at most 100 ms
+// after CloseTimeout): a send of that goroutine
 // through the bus (its transport) or a
 // Metrics callback or log handler that has not returned by then is
 // abandoned (counted in [Conn.Stats] until it returns), and the
@@ -190,6 +209,10 @@ func (c *Conn) Close() error {
 		c.rcall.Abandon()
 	}
 	t.Stop()
+	if c.sec != nil { // first: a callback that fails there is logged by obs
+		step, _ := observe.StepDeadline(deadline)
+		c.sec.Close(step)
+	}
 	if c.obs != nil {
 		step, _ := observe.StepDeadline(deadline)
 		c.obs.Close(step)
@@ -203,6 +226,9 @@ func (c *Conn) Stats() Stats {
 	var st Stats
 	if c.obs != nil {
 		st.ObservationsDropped = c.obs.Dropped()
+	}
+	if c.sec != nil {
+		st.SecurityObservationsDropped = c.sec.Dropped()
 	}
 	st.Abandoned = c.abandoned.Now() // before the total: never above it
 	st.AbandonedTotal = c.abandoned.Total()
@@ -573,12 +599,10 @@ func (c *Conn) proceed() {
 func (c *Conn) emit() {}
 
 // deliver makes the call of r on the observation goroutine.
-func (c *Conn) deliver(r *report, _ []byte) {
+func (c *Conn) deliver(r *report, payload []byte) {
 	switch r.kind {
 	case reportReceived:
 		c.cfg.Metrics.OnMessageReceived(r.size, r.d)
-	case reportFailed:
-		c.cfg.Metrics.OnError("receive", r.err)
 	case reportFailedLog:
 		c.cfg.Logger.Debug("isotp: receive failed", "rx", uint32(c.cfg.RxID), "error", r.err)
 	case reportQueueFull:
@@ -591,15 +615,35 @@ func (c *Conn) deliver(r *report, _ []byte) {
 		c.cfg.Logger.Warn("isotp: flow control frames dropped", "rx", uint32(c.cfg.RxID))
 	case reportSent:
 		c.cfg.Metrics.OnMessageSent(r.size, r.d)
-	case reportSendFailed:
-		c.cfg.Metrics.OnError("send", r.err)
 	case reportSendFailedLog:
 		c.cfg.Logger.Debug("isotp: send failed", "tx", uint32(c.cfg.TxID), "size", r.size, "error", r.err)
+	case reportCallbackLog:
+		c.logCallback(r.op, r.value, payload)
+	case reportFailed, reportSendFailed: // on the security lane (metric)
 	}
 }
 
+// deliverSecurity makes the call of r on the security observation
+// goroutine. It never calls the logger.
+func (c *Conn) deliverSecurity(r *report, _ []byte) {
+	op := "receive"
+	if r.kind == reportSendFailed {
+		op = "send"
+	}
+	c.cfg.Metrics.OnError(op, r.err)
+}
+
+// logCallback logs a callback that did not return normally.
+func (c *Conn) logCallback(callback string, value any, stack []byte) {
+	c.cfg.Logger.Error("isotp: callback did not return normally", "callback", callback, "value", value, "stack", string(stack))
+}
+
 func (c *Conn) metric(r report) {
-	if c.observe {
+	switch {
+	case !c.observe:
+	case r.kind.security():
+		c.sec.Push(r, nil)
+	default:
 		c.obs.Push(r, nil)
 	}
 }

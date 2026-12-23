@@ -113,8 +113,10 @@ Grouped into gaps and follow-ups, with what is not verified:
   1 s), with the callback counted as abandoned: start it with
   `go x.Close()`. OBSERVABILITY.md has the contract.
 - Observations (`Metrics` calls, log entries) that do not fit the
-  observation queue are dropped and counted
-  (`Stats().ObservationsDropped`), not delivered late.
+  queue of their kind are dropped and counted
+  (`Stats().ObservationsDropped`, `Stats().SecurityObservationsDropped`),
+  not delivered late. There is no order between the two kinds: a state
+  change may be reported before the error frame that caused it.
 - `Subscription.Frames()` is deprecated. Once it was called, a full
   `DropOldest` queue is discarded whole, not only its oldest frame: a
   frame already in the channel cannot be changed to announce a loss
