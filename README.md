@@ -17,6 +17,8 @@ generator. No cgo; the one dependency outside the standard library is
 [go-serial](https://github.com/otfabric/go-serial) (pure Go), for serial
 ports.
 
+New to CAN? Start with [PROTOCOL.md](PROTOCOL.md).
+
 | Package | What it does |
 |---------|--------------|
 | [`canbus`](https://pkg.go.dev/github.com/otfabric/go-canbus) | Frames (11/29-bit IDs, CAN FD with BRS/ESI, remote, error frames, DLC 9..15), the CAN FD DLC table, filters with exact Linux `CAN_RAW_FILTER` semantics, error-frame decoding, CAN XL frames, the `Transport` interface and `Bus` (one transport shared by many subscriptions with bounded queues), slog logging and metrics hooks |
